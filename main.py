@@ -81,12 +81,17 @@ def parse_args(args=None):
     parser.add_argument('-b', '--batch_size', default=1024, type=int)
     parser.add_argument('-r', '--regularization_coeff', default=0.0, type=float)
     parser.add_argument('-rp', '--regularization_p', default=3, type=int)
+    parser.add_argument('--norm_p', default=None, type=float,
+                        help='Norm p for Lp normalization of embeddings (default: None, no normalization)')
     parser.add_argument('--test_batch_size', default=4, type=int)
     parser.add_argument('--uni_weight', action='store_true')
     
     parser.add_argument('-lr', '--learning_rate', default=0.0001, type=float)
     parser.add_argument('-cpu', '--cpu_num', default=4, type=int)
     parser.add_argument('-init', '--init_checkpoint', default=None, type=str)
+    
+    parser.add_argument('--optimizer', default='Adam', type=str, 
+                        help='Optimizer options: Adam, Adagrad, SGD, radam (RiemannianAdam), rsgd (RiemannianSGD)')
     parser.add_argument('-save', '--save_path', default=None, type=str)
     parser.add_argument('--epochs', default=100, type=int)
     parser.add_argument('--warm_up_epochs', default=None, type=int)
@@ -117,6 +122,8 @@ def parse_args(args=None):
     
     parser.add_argument('--nentity', type=int, default=0, help='DO NOT MANUALLY SET')
     parser.add_argument('--nrelation', type=int, default=0, help='DO NOT MANUALLY SET')
+
+    parser.add_argument('--seed', default=42, type=int)
 
     # =========================================================================
     # Áp dụng Defaults từ JSON và Parse CLI args để đè lên
@@ -159,14 +166,15 @@ def override_config(args):
     with open(os.path.join(args.init_checkpoint, 'config.json'), 'r') as fjson:
         argparse_dict = json.load(fjson)
     
-    args.countries = argparse_dict['countries']
+    args.countries = argparse_dict.get('countries', False)
     if args.data_path is None:
         args.data_path = argparse_dict['data_path']
     args.model = argparse_dict['model']
     args.double_entity_embedding = argparse_dict['double_entity_embedding']
     args.double_relation_embedding = argparse_dict['double_relation_embedding']
     args.dim = argparse_dict['dim']
-    args.test_batch_size = argparse_dict['test_batch_size']
+    args.test_batch_size = argparse_dict.get('test_batch_size', 4)    
+    args.norm_p = argparse_dict.get('norm_p', None)
 
 
 def save_model(model, optimizer, save_variable_list, args, checkpoint_name='checkpoint'):
@@ -216,12 +224,16 @@ def read_triple(file_path, entity2id, relation2id):
 
 def set_logger(args):
     '''
-    Write logs to checkpoint file ONLY (to avoid breaking tqdm progress bar on console)
+    Write logs to a single file. Avoid StreamHandler to console to prevent cluttering tqdm output.
     '''
     if args.do_train:
         log_file = os.path.join(args.save_path, 'train.log')
     else:
         log_file = os.path.join(args.save_path or args.init_checkpoint, 'test.log')
+
+    # Xóa các handler cũ nếu có
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
 
     logging.basicConfig(
         format='%(asctime)s %(levelname)-8s %(message)s',
@@ -251,7 +263,23 @@ def save_results_to_txt(filepath, mode, metrics):
         f.write("\n")
 
 
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
 def main(args):
+    if hasattr(args, 'seed') and args.seed is not None:
+        set_seed(args.seed)
+    else:
+        set_seed(42) # Default seed
+
     if (not args.do_train) and (not args.do_valid) and (not args.do_test):
         raise ValueError('one of train/val/test mode must be choosed.')
     
@@ -316,6 +344,7 @@ def main(args):
         double_entity_embedding=args.double_entity_embedding,
         double_relation_embedding=args.double_relation_embedding,
         score_mode=resolve_score_mode(args),
+        norm_p=getattr(args, 'norm_p', None)
     )
     
     if args.cuda:
@@ -398,7 +427,12 @@ def main(args):
         epoch_times = []
         
         # Vòng lặp ngoài theo Epochs
-        epoch_bar = tqdm(range(init_epoch, args.epochs + 1), desc='Training', unit='epoch', dynamic_ncols=True)
+        epoch_bar = tqdm(
+            range(init_epoch, args.epochs + 1),
+            desc='Training',
+            unit='epoch',
+            dynamic_ncols=True
+        )
         
         for epoch in epoch_bar:
             epoch_start_time = time.time()
@@ -407,7 +441,14 @@ def main(args):
                 update_kgau_gamma_schedule(args)
             
             # Vòng lặp trong theo Batch/Steps
-            step_bar = tqdm(range(steps_per_epoch_val), desc=f'  Epoch {epoch}', unit='batch', leave=False, dynamic_ncols=True)
+            step_bar = tqdm(
+                range(steps_per_epoch_val),
+                desc=f'  Epoch {epoch}',
+                unit='batch',
+                leave=False,
+                dynamic_ncols=True,
+                disable=True #Thêm disable=True để tắt thanh tiến trình training
+            )
             
             for _ in step_bar:
                 log = kge_model.train_step(kge_model, optimizer, train_iterator, args)

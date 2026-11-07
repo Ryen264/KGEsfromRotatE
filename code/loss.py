@@ -524,8 +524,35 @@ def update_kgau_gamma_schedule(args):
 
 def build_training_optimizer(model, args):
     lr = args.learning_rate
+    opt_name = getattr(args, 'optimizer', 'Adam').lower()
+
+    # Hàm hỗ trợ map tên optimizer sang Class tương ứng
+    def get_optimizer_class(name):
+        if name == 'adam':
+            return torch.optim.Adam
+        elif name == 'adagrad':
+            return torch.optim.Adagrad
+        elif name == 'sgd':
+            return torch.optim.SGD
+        elif name in ['radam', 'riemannianadam']:
+            try:
+                from geoopt.optim import RiemannianAdam
+                return RiemannianAdam
+            except ImportError:
+                raise ImportError("Vui lòng cài đặt geoopt (pip install geoopt) để dùng RiemannianAdam cho MuRP")
+        elif name in ['rsgd', 'riemanniansgd']:
+            try:
+                from geoopt.optim import RiemannianSGD
+                return RiemannianSGD
+            except ImportError:
+                raise ImportError("Vui lòng cài đặt geoopt (pip install geoopt) để dùng RiemannianSGD cho MuRP")
+        else:
+            return torch.optim.Adam # Fallback mặc định
+
+    OptClass = get_optimizer_class(opt_name)
+
     if not is_learnable_kgau_gammas(args):
-        return torch.optim.Adam(
+        return OptClass(
             filter(lambda p: p.requires_grad, model.parameters()),
             lr=lr,
         )
@@ -541,10 +568,12 @@ def build_training_optimizer(model, args):
             gamma_params.append(param)
         else:
             embedding_params.append(param)
+            
     param_groups = [{'params': embedding_params, 'lr': lr}]
     if gamma_params:
         param_groups.append({'params': gamma_params, 'lr': gamma_lr})
-    return torch.optim.Adam(param_groups)
+        
+    return OptClass(param_groups)
 
 
 def set_optimizer_learning_rates(optimizer, lr, gamma_lr=None):

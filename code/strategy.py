@@ -1,3 +1,12 @@
+"""
+Training strategies for KGEs.
+
+Includes:
+1. NegSamp: uniform / bernoulli / selfadv
+2. AllNeg: 1vsAll / KvsAll
+3. KGAU: alignment-uniformity loss on positives only (no negatives)
+"""
+
 import os
 
 import numpy as np

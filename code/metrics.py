@@ -1,7 +1,7 @@
 """Metrics for evaluating Knowledge Graph Embedding models.
 
-Includes ranking metrics for Link Prediction and classification metrics 
-for Value Classification (Triple Classification) tasks.
+Includes ranking metrics for Link Prediction
+and classification metrics for Triple Classification tasks.
 """
 
 from typing import List, Sequence, Tuple

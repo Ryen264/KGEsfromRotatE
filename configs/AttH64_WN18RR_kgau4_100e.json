@@ -6,6 +6,7 @@
   "dim": 64,
   "batch_size": 512,
   "margin_gamma": 200.0,
+  "optimizer": "adam",
   "learning_rate": 0.002,
   "epochs": 100,
   "test_batch_size": 8,

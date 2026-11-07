@@ -1,22 +1,25 @@
-"""Knowledge Graph Embedding (KGE) models.
+"""
+Knowledge Graph Embedding (KGE) models.
 
-This module implements:
-  - KGEBase: common interface for a KGE score function.
-  - ComplEx, RotatE: score functions, each in its own class, exposing
-    `query_encoder` / `target_encoder` / `score` so that training
-    strategies (NegSamp, AllNeg, KGAU...) can reuse the same query /
-    target embeddings the score is built from.
-  - KGEModel: the nn.Module wrapping entity/relation embedding tables
-    around a KGE score function, plus the train/eval loop entry points
-    (`train_step`, `test_step`).
+Includes:
+[Euclidean Space]:
+1. TransE
+2. DistMult
+3. MuRE
 
-RotatE's all-entity scoring path (`score_query_entities`) is backed by a
-custom autograd.Function (`_RotatEScoreQueryEntities`) with an optional
-Triton-accelerated kernel, so it never materializes a [batch, nentity, dim]
-tensor. The Triton kernels are defined as plain module-level functions
-because `@triton.jit` requires that (it cannot decorate bound methods);
-they are private implementation details of RotatE and are not meant to be
-used directly.
+[Complex Space]:
+4. ComplEx
+5. RotatE
+6. pRotatE
+
+[Quaternion Space]:
+7. QuatE
+8. TransERR
+
+[Hyperbolic Space]:
+9. MuRP
+10. AttH
+
 """
 
 import logging
@@ -27,8 +30,8 @@ import random # Thêm module random để sinh negative samples
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from .dataloader import TestDataset
 from .loss import (
@@ -43,6 +46,7 @@ from .metrics import (
     rotate_ranking_metrics_from_ranks
 )
 from .strategy import get_strategy, resolve_strategy_name
+from .space import EuclideanSpace, ComplexSpace, QuaternionSpace, HyperbolicSpace
 
 try:
     import triton
@@ -71,139 +75,6 @@ def resolve_score_mode(args):
         pass
     return 'distance'
 
-# =============================================================================
-# Base space
-# =============================================================================
-
-class BaseSpace:
-    @staticmethod
-    def normalize(x):
-        raise NotImplementedError
-
-    @staticmethod
-    def distance(q, y):
-        raise NotImplementedError
-
-
-# =============================================================================
-# Euclidean space
-# =============================================================================
-
-class EuclideanSpace(BaseSpace):
-    @staticmethod
-    def normalize(x):
-        # Chuẩn hóa L2 toàn cục trên không gian thực
-        return F.normalize(x, p=2, dim=-1)
-    
-    @staticmethod
-    def distance(q, y):
-        # Khoảng cách L2 (Euclidean)
-        return torch.norm(q - y, p=2, dim=-1)
-
-
-# =============================================================================
-# Complex space
-# =============================================================================
-
-class ComplexSpace(BaseSpace):
-    @staticmethod
-    def normalize(x):
-        # Chuẩn hóa element-wise modulus cho số phức để giữ nguyên góc pha
-        re, im = torch.chunk(x, 2, dim=-1)
-        modulus = torch.sqrt(re**2 + im**2).clamp_min(1e-12)
-        return torch.cat([re / modulus, im / modulus], dim=-1)
-
-    @staticmethod
-    def distance(q, y):
-        # Khoảng cách L1 trên mặt phẳng phức (duy trì gradient ổn định)
-        re_q, im_q = torch.chunk(q, 2, dim=-1)
-        re_y, im_y = torch.chunk(y, 2, dim=-1)
-        return torch.norm(re_q - re_y, p=1, dim=-1) + torch.norm(im_q - im_y, p=1, dim=-1)
-
-
-# =============================================================================
-# Quaternion space
-# =============================================================================
-
-class QuaternionSpace(BaseSpace):
-    @staticmethod
-    def normalize(x):
-        # Chuẩn hóa Quaternion (giống hàm q_norm trong TransERR và việc chia denominator_b trong QuatE)
-        s, i, j, k = torch.chunk(x, 4, dim=-1)
-        modulus = torch.sqrt(s**2 + i**2 + j**2 + k**2).clamp_min(1e-12)
-        return torch.cat([s / modulus, i / modulus, j / modulus, k / modulus], dim=-1)
-
-    @staticmethod
-    def distance(q, y):
-        # TransERR sử dụng chuẩn L1 cho khoảng cách
-        s_q, i_q, j_q, k_q = torch.chunk(q, 4, dim=-1)
-        s_y, i_y, j_y, k_y = torch.chunk(y, 4, dim=-1)
-        return (torch.norm(s_q - s_y, p=1, dim=-1) +
-                torch.norm(i_q - i_y, p=1, dim=-1) +
-                torch.norm(j_q - j_y, p=1, dim=-1) +
-                torch.norm(k_q - k_y, p=1, dim=-1))
-
-    @staticmethod
-    def hamilton_product(a, b):
-        # Tích Hamilton kết hợp 4 thành phần của số siêu phức
-        s_a, x_a, y_a, z_a = torch.chunk(a, 4, dim=-1)
-        s_b, x_b, y_b, z_b = torch.chunk(b, 4, dim=-1)
-
-        A = s_a * s_b - x_a * x_b - y_a * y_b - z_a * z_b
-        B = s_a * x_b + s_b * x_a + y_a * z_b - y_b * z_a
-        C = s_a * y_b + s_b * y_a + z_a * x_b - z_b * x_a
-        D = s_a * z_b + s_b * z_a + x_a * y_b - x_b * y_a
-        return torch.cat([A, B, C, D], dim=-1)
-
-
-# =============================================================================
-# Hyperbolic space
-# =============================================================================
-
-class HyperbolicSpace(BaseSpace):
-    @staticmethod
-    def normalize(x, maxnorm=1.0 - 1e-5):
-        # Giới hạn norm của vector trong đĩa Poincaré (phải nhỏ hơn 1)
-        norm = torch.norm(x, p=2, dim=-1, keepdim=True).clamp_min(1e-15)
-        projected = x / norm * maxnorm
-        return torch.where(norm > maxnorm, projected, x)
-
-    @staticmethod
-    def distance(q, y, c=1.0):
-        # Khoảng cách Poincaré dựa trên phép cộng Möbius (-q + y)
-        # c là độ cong (curvature), mặc định c=1.0. Trong AttH c có thể học được
-        sqdist = (2. * HyperbolicSpace.artanh(
-            torch.clamp(torch.norm(HyperbolicSpace.mobius_add(-q, y, c), p=2, dim=-1), 1e-10, 1 - 1e-5)
-        ))**2
-        return sqdist
-
-    @staticmethod
-    def artanh(x):
-        x = torch.clamp(x, -1.0 + 1e-5, 1.0 - 1e-5)
-        return 0.5 * torch.log((1 + x) / (1 - x))
-
-    @staticmethod
-    def mobius_add(u, v, c=1.0):
-        # Phép cộng Möbius trong đĩa Poincaré
-        norm_u_sq = torch.norm(u, p=2, dim=-1, keepdim=True) ** 2
-        norm_v_sq = torch.norm(v, p=2, dim=-1, keepdim=True) ** 2
-        dot_uv = (u * v).sum(dim=-1, keepdim=True)
-        num = (1 + 2 * c * dot_uv + c * norm_v_sq) * u + (1 - c * norm_u_sq) * v
-        den = 1 + 2 * c * dot_uv + c ** 2 * norm_u_sq * norm_v_sq
-        return num / den.clamp_min(1e-15)
-
-    @staticmethod
-    def expmap0(v, c=1.0):
-        # Ánh xạ từ không gian tiếp tuyến (Euclid) vào không gian Hyperbolic
-        norm_v = torch.norm(v, p=2, dim=-1, keepdim=True)
-        return torch.tanh(np.sqrt(c) * norm_v) * (v / norm_v.clamp_min(1e-15)) / np.sqrt(c)
-
-    @staticmethod
-    def logmap0(y, c=1.0):
-        # Ánh xạ từ không gian Hyperbolic về không gian tiếp tuyến (Euclid)
-        norm_y = torch.norm(y, p=2, dim=-1, keepdim=True)
-        return HyperbolicSpace.artanh(np.sqrt(c) * norm_y) * (y / norm_y.clamp_min(1e-15)) / np.sqrt(c)
-
 
 # =============================================================================
 # Base class
@@ -220,6 +91,9 @@ class KGEBase(object):
     embeddings separately (e.g. KGAU-style alignment losses) can reuse
     them instead of recomputing.
     '''
+    def __init__(self, norm_p=None, **kwargs):
+        # Đóng gói norm_p thành kwargs để dễ dàng truyền vào self.space.distance(**self.space_kwargs)
+        self.space_kwargs = {'p': norm_p} if norm_p is not None else {}
 
     @staticmethod
     def _split_complex(x):
@@ -245,7 +119,8 @@ class TransE(KGEBase):
     TransE: Translating Embeddings for Modeling Multi-relational Data.
     '''
     
-    def __init__(self, margin_gamma, embedding_range=None, score_mode='distance', space=EuclideanSpace):
+    def __init__(self, margin_gamma, embedding_range=None, score_mode='distance', space=EuclideanSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
         self.margin_gamma = margin_gamma
         self.score_mode = score_mode
         self.space = space
@@ -265,10 +140,10 @@ class TransE(KGEBase):
         target = self.target_encoder(head, relation, tail, mode)
 
         if self.score_mode == 'cosine':
-            query_n = self.space.normalize(query)
-            target_n = self.space.normalize(target)
-            return -self.space.distance(query_n, target_n)
-        return self.margin_gamma.item() - self.space.distance(query, target)
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            target_n = self.space.normalize(target, **self.space_kwargs)
+            return -self.space.distance(query_n, target_n, **self.space_kwargs)
+        return self.margin_gamma.item() - self.space.distance(query, target, **self.space_kwargs)
 
 
 # =============================================================================
@@ -280,7 +155,8 @@ class DistMult(KGEBase):
     DistMult: Semantic matching model via bilinear dot product.
     '''
 
-    def __init__(self, score_mode='distance', space=EuclideanSpace):
+    def __init__(self, score_mode='distance', space=EuclideanSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
         self.score_mode = score_mode
         self.space = space
 
@@ -299,10 +175,10 @@ class DistMult(KGEBase):
         target = self.target_encoder(head, relation, tail, mode)
 
         if self.score_mode == 'cosine':
-            query_n = self.space.normalize(query)
-            target_n = self.space.normalize(target)
-            return -self.space.distance(query_n, target_n)
-        return (query * target).sum(dim=-1)
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            target_n = self.space.normalize(target, **self.space_kwargs)
+            return -self.space.distance(query_n, target_n, **self.space_kwargs)
+        return self.space.inner_product(query, target)
 
 
 # =============================================================================
@@ -314,7 +190,9 @@ class MuRE(KGEBase):
     MuRE: Multi-Relational Euclidean model.
     '''
 
-    def __init__(self, space=EuclideanSpace):
+    def __init__(self, score_mode='distance', space=EuclideanSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
+        self.score_mode = score_mode
         self.space = space
 
     def query_encoder(self, head, relation, tail, mode):
@@ -333,8 +211,12 @@ class MuRE(KGEBase):
         query = self.query_encoder(head, relation, tail, mode)
         target = self.target_encoder(head, relation, tail, mode)
         
-        # Khoảng cách Euclid bình phương + bias
-        sqdist = torch.sum(torch.pow(query - target, 2), dim=-1)
+        if self.score_mode == 'cosine':
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            target_n = self.space.normalize(target, **self.space_kwargs)
+            return -self.space.distance(query_n, target_n, **self.space_kwargs) + head_bias + tail_bias
+            
+        sqdist = self.space.distance(query, target, **self.space_kwargs)
         return -sqdist + head_bias + tail_bias
 
 
@@ -351,40 +233,15 @@ class ComplEx(KGEBase):
     Re(<h * r, conj(t)>).
     '''
 
-    def __init__(self, score_mode='distance', space=ComplexSpace):
+    def __init__(self, score_mode='distance', space=ComplexSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
         self.score_mode = score_mode
         self.space = space
 
-    @staticmethod
-    def _merge_complex(re_part, im_part):
-        return torch.cat([re_part, im_part], dim=-1)
-
-    @classmethod
-    def _complex_mult(cls, a, b):
-        re_a, im_a = cls._split_complex(a)
-        re_b, im_b = cls._split_complex(b)
-        re_part = re_a * re_b - im_a * im_b
-        im_part = re_a * im_b + im_a * re_b
-        return cls._merge_complex(re_part, im_part)
-
-    @classmethod
-    def _complex_conj_mult(cls, a, b):
-        re_a, im_a = cls._split_complex(a)
-        re_b, im_b = cls._split_complex(b)
-        re_part = re_a * re_b + im_a * im_b
-        im_part = re_a * im_b - im_a * re_b
-        return cls._merge_complex(re_part, im_part)
-
-    @classmethod
-    def _hermitian_dot(cls, a, b):
-        re_a, im_a = cls._split_complex(a)
-        re_b, im_b = cls._split_complex(b)
-        return (re_a * re_b + im_a * im_b).sum(dim=-1)
-
     def query_encoder(self, head, relation, tail, mode):
         if mode == 'head-batch':
-            return self._complex_conj_mult(relation, tail)
-        return self._complex_mult(head, relation)
+            return self.space.conj_multiply(relation, tail)
+        return self.space.multiply(head, relation)
 
     def target_encoder(self, head, relation, tail, mode):
         if mode == 'head-batch':
@@ -396,10 +253,10 @@ class ComplEx(KGEBase):
         target = self.target_encoder(head, relation, tail, mode)
         
         if self.score_mode == 'cosine':
-            query_n = self.space.normalize(query)
-            target_n = self.space.normalize(target)
-            return -self.space.distance(query_n, target_n)
-        return self._hermitian_dot(query, target)
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            target_n = self.space.normalize(target, **self.space_kwargs)
+            return -self.space.distance(query_n, target_n, **self.space_kwargs)
+        return self.space.inner_product(query, target)
 
     def score_query_entities(self, query, entity_embedding):
         '''
@@ -835,13 +692,10 @@ class RotatE(KGEBase):
     '''
     SCORE_MODES = ('distance', 'cosine')
 
-    def __init__(self, embedding_range, margin_gamma, score_mode='distance', space=ComplexSpace):
+    def __init__(self, embedding_range, margin_gamma, score_mode='distance', space=ComplexSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
         if score_mode not in self.SCORE_MODES:
-            raise ValueError(
-                'RotatE score_mode must be one of {}, got {}'.format(
-                    self.SCORE_MODES, score_mode
-                )
-            )
+            raise ValueError('RotatE score_mode must be one of {}, got {}'.format(self.SCORE_MODES, score_mode))
         self.embedding_range = embedding_range
         self.margin_gamma = margin_gamma
         self.score_mode = score_mode
@@ -877,10 +731,10 @@ class RotatE(KGEBase):
         target = self.target_encoder(head, relation, tail, mode)
 
         if self.score_mode == 'cosine':
-            query_n = self.space.normalize(query)
-            target_n = self.space.normalize(target)
-            return -self.space.distance(query_n, target_n)
-        return self.margin_gamma.item() - self.space.distance(query, target)
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            target_n = self.space.normalize(target, **self.space_kwargs)
+            return -self.space.distance(query_n, target_n, **self.space_kwargs)
+        return self.margin_gamma.item() - self.space.distance(query, target, **self.space_kwargs)
 
     def score_query_entities(self, query, entity_embedding):
         '''
@@ -912,7 +766,9 @@ class pRotatE(KGEBase):
     '''
     pRotatE: Knowledge Graph Embedding by Relational Rotation (Phase only).
     '''
-    def __init__(self, embedding_range, margin_gamma, modulus, score_mode='distance', space=EuclideanSpace):
+
+    def __init__(self, embedding_range, margin_gamma, modulus, score_mode='distance', space=EuclideanSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
         self.margin_gamma = margin_gamma
         self.embedding_range = embedding_range
         self.modulus = modulus
@@ -963,13 +819,14 @@ class QuatE(KGEBase):
     QuatE: Quaternion Knowledge Graph Embeddings.
     '''
 
-    def __init__(self, score_mode='distance', space=QuaternionSpace):
+    def __init__(self, score_mode='distance', space=QuaternionSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
         self.score_mode = score_mode
         self.space = space
 
     def query_encoder(self, head, relation, tail, mode):
         # Chuẩn hóa relation quaternion
-        rel_norm = self.space.normalize(relation)
+        rel_norm = self.space.normalize(relation, **self.space_kwargs)
         if mode == 'head-batch':
             # Nghịch đảo Quaternion cho relation (đảo dấu phần ảo x, y, z)
             s, x, y, z = torch.chunk(rel_norm, 4, dim=-1)
@@ -987,12 +844,10 @@ class QuatE(KGEBase):
         target = self.target_encoder(head, relation, tail, mode)
 
         if self.score_mode == 'cosine':
-            query_n = self.space.normalize(query)
-            target_n = self.space.normalize(target)
-            return -self.space.distance(query_n, target_n)
-        
-        # QuatE dùng tích vô hướng (inner product) ở bước cuối cùng
-        return (query * target).sum(dim=-1)
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            target_n = self.space.normalize(target, **self.space_kwargs)
+            return -self.space.distance(query_n, target_n, **self.space_kwargs)        
+        return self.space.inner_product(query, target)
 
 
 # =============================================================================
@@ -1004,7 +859,8 @@ class TransERR(KGEBase):
     TransERR: Translation-based Knowledge Graph Embedding via Efficient Relation Rotation
     '''
 
-    def __init__(self, margin_gamma, embedding_range=None, score_mode='distance', space=QuaternionSpace):
+    def __init__(self, margin_gamma, embedding_range=None, score_mode='distance', space=QuaternionSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
         self.margin_gamma = margin_gamma
         self.score_mode = score_mode
         self.space = space
@@ -1014,22 +870,22 @@ class TransERR(KGEBase):
         wh, r, wt = torch.chunk(relation, 3, dim=-1)
         if mode == 'head-batch':
             # Với target là head, query đại diện cho phần còn lại: calc(tail, wt) - r
-            wt_norm = self.space.normalize(wt) #
+            wt_norm = self.space.normalize(wt, **self.space_kwargs)
             return self.space.hamilton_product(tail, wt_norm) - r
         else:
             # Vời target là tail, query đại diện cho: calc(head, wh) + r
-            wh_norm = self.space.normalize(wh) #
+            wh_norm = self.space.normalize(wh, **self.space_kwargs)
             return self.space.hamilton_product(head, wh_norm) + r
 
     def target_encoder(self, head, relation, tail, mode):
         wh, r, wt = torch.chunk(relation, 3, dim=-1)
         if mode == 'head-batch':
             # target là calc(head, wh)
-            wh_norm = self.space.normalize(wh) #
+            wh_norm = self.space.normalize(wh, **self.space_kwargs)
             return self.space.hamilton_product(head, wh_norm)
         else:
             # target là calc(tail, wt)
-            wt_norm = self.space.normalize(wt) #
+            wt_norm = self.space.normalize(wt, **self.space_kwargs)
             return self.space.hamilton_product(tail, wt_norm)
 
     def score(self, head, relation, tail, mode):
@@ -1037,12 +893,10 @@ class TransERR(KGEBase):
         target = self.target_encoder(head, relation, tail, mode)
 
         if self.score_mode == 'cosine':
-            query_n = self.space.normalize(query)
-            target_n = self.space.normalize(target)
-            return -self.space.distance(query_n, target_n)
-        
-        # Hàm loss chuẩn L1 của TransERR
-        return self.margin_gamma.item() - self.space.distance(query, target)
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            target_n = self.space.normalize(target, **self.space_kwargs)
+            return -self.space.distance(query_n, target_n, **self.space_kwargs)
+        return self.margin_gamma.item() - self.space.distance(query, target, **self.space_kwargs)
 
 
 # =============================================================================
@@ -1054,50 +908,46 @@ class MuRP(KGEBase):
     MuRP: Multi-Relational Poincaré model.
     '''
 
-    def __init__(self, space=HyperbolicSpace):
+    def __init__(self, score_mode='distance', space=HyperbolicSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
+        self.score_mode = score_mode
         self.space = space
 
     def query_encoder(self, head, relation, tail, mode):
         Ru, rvh = torch.chunk(relation, 2, dim=-1)
-        rvh_n = self.space.normalize(rvh)
+        rvh_n = self.space.normalize(rvh, **self.space_kwargs)
 
         if mode == 'head-batch':
-            # Với target là head, query bắt đầu từ tail:
-            # Đảo ngược phép cộng Möbius: tail \ominus rvh_n = tail \oplus (-rvh_n)
-            tail_n = self.space.normalize(tail)
+            tail_n = self.space.normalize(tail, **self.space_kwargs)
             v_inv = self.space.mobius_add(tail_n, -rvh_n)
-            v_inv = self.space.normalize(v_inv)
-            # Đảo ngược phép biến đổi đường chéo:
+            v_inv = self.space.normalize(v_inv, **self.space_kwargs)
             v_e = self.space.logmap0(v_inv)
-            v_W = v_e / Ru.clamp_min(1e-5)
+            v_W = v_e / Ru.clamp_min(1e-3)
             v_m = self.space.expmap0(v_W)
-            return self.space.normalize(v_m)
+            return self.space.normalize(v_m, **self.space_kwargs)
         else:
-            # Với target là tail, query bắt đầu từ head:
-            head_n = self.space.normalize(head)
+            head_n = self.space.normalize(head, **self.space_kwargs)
             u_e = self.space.logmap0(head_n)
             u_W = u_e * Ru
             u_m = self.space.expmap0(u_W)
-            u_m = self.space.normalize(u_m)
+            u_m = self.space.normalize(u_m, **self.space_kwargs)
             query = self.space.mobius_add(u_m, rvh_n)
-            return self.space.normalize(query)
+            return self.space.normalize(query, **self.space_kwargs)
 
     def target_encoder(self, head, relation, tail, mode):
         target = head if mode == 'head-batch' else tail
-        return self.space.normalize(target)
+        return self.space.normalize(target, **self.space_kwargs)
 
     def score(self, head, relation, tail, head_bias=0.0, tail_bias=0.0, mode='tail-batch'):
         if isinstance(head_bias, str):
             mode = head_bias
             head_bias = 0.0
             tail_bias = 0.0
-        if head_bias is None:
-            head_bias = 0.0
-        if tail_bias is None:
-            tail_bias = 0.0
+            
         query = self.query_encoder(head, relation, tail, mode)
         target = self.target_encoder(head, relation, tail, mode)
-        sqdist = self.space.distance(query, target)
+        
+        sqdist = self.space.distance(query, target, **self.space_kwargs)
         return -sqdist + head_bias + tail_bias
 
 
@@ -1110,14 +960,15 @@ class AttH(KGEBase):
     AttH: Hyperbolic Attention Model (Reflection + Rotation).
     '''
 
-    def __init__(self, space=HyperbolicSpace):
+    def __init__(self, score_mode='distance', space=HyperbolicSpace, norm_p=None, **kwargs):
+        super().__init__(norm_p=norm_p)
+        self.score_mode = score_mode
         self.space = space
         # Độ cong c có thể thiết lập là nn.Parameter trong KGEModel và truyền vào
         self.c = 1.0 
 
     def _givens_rotation(self, rot, entity):
         # Xấp xỉ phép quay Givens: tách tensor thành các khối 2D và nhân ma trận quay
-        # (Cần triển khai hàm tiện ích givens_rotations tương ứng)
         return rot * entity 
 
     def _givens_reflection(self, ref, entity):
@@ -1139,6 +990,7 @@ class AttH(KGEBase):
         att_weights = torch.softmax(att_weights, dim=1)
         att_q = torch.sum(att_weights * cands, dim=1)
         
+        # Áp dụng phép biến đổi hyperbolic
         lhs = self.space.expmap0(att_q, self.c)
         rel_h = self.space.expmap0(rel, self.c)
         
@@ -1152,8 +1004,7 @@ class AttH(KGEBase):
         query = self.query_encoder(head, relation, tail, mode)
         target = self.target_encoder(head, relation, tail, mode)
         
-        # Trả về khoảng cách âm bình phương
-        return -self.space.distance(query, target, self.c)
+        return -self.space.distance(query, target, self.c, **self.space_kwargs)
 
 KGE_SCORERS = {
     'TransE': TransE,
@@ -1181,14 +1032,22 @@ class KGEModel(nn.Module):
 
     def __init__(self, model_name, nentity, nrelation, dim, margin_gamma,
                  double_entity_embedding=False, double_relation_embedding=False,
-                 score_mode='distance'):
+                 score_mode='distance', norm_p=None):
         super(KGEModel, self).__init__()
         self.model_name = model_name
         self.nentity = nentity
         self.nrelation = nrelation
         self.dim = dim
         self.epsilon = 2.0
-        self.score_mode = score_mode
+        self.norm_p = norm_p
+        
+        # BẢO VỆ MÔ HÌNH PHI EUCLID: Ép buộc MuRP và AttH phải dùng distance,
+        # bỏ qua yêu cầu 'cosine' mặc định từ KGAU Strategy.
+        if model_name in ['MuRP', 'AttH']:
+            self.score_mode = 'distance'
+            score_mode = 'distance'
+        else:
+            self.score_mode = score_mode
 
         self.margin_gamma = nn.Parameter(
             torch.Tensor([margin_gamma]),
@@ -1244,25 +1103,18 @@ class KGEModel(nn.Module):
         if model_name not in KGE_SCORERS:
             raise ValueError('model %s not supported' % model_name)
 
-        # Cập nhật phân nhánh khởi tạo Scorer
+        # Đóng gói khởi tạo Scorer với norm_p linh hoạt
+        kwargs = {
+            'score_mode': score_mode,
+            'norm_p': norm_p,
+        }
         if model_name in ['RotatE', 'TransE', 'TransERR', 'pRotatE']:
-            kwargs = {
-                'embedding_range': self.embedding_range,
-                'margin_gamma': self.margin_gamma,
-                'score_mode': score_mode,
-            }
+            kwargs['embedding_range'] = self.embedding_range
+            kwargs['margin_gamma'] = self.margin_gamma
             if model_name == 'pRotatE':
                 kwargs['modulus'] = self.modulus
-            self.kge_scorer = KGE_SCORERS[model_name](**kwargs)
-        elif model_name in ['DistMult', 'ComplEx', 'QuatE']:
-            self.kge_scorer = KGE_SCORERS[model_name](score_mode=score_mode)
-        elif model_name in ['MuRE', 'MuRP', 'AttH']:
-            # Các mô hình này tạm thời sử dụng tham số mặc định của constructor
-            self.kge_scorer = KGE_SCORERS[model_name]()
-        else:
-            self.kge_scorer = KGE_SCORERS[model_name]()
-            
-        # Placeholder cho mô hình Generator (được sử dụng riêng bởi KBGAN Strategy)
+
+        self.kge_scorer = KGE_SCORERS[model_name](**kwargs)
         self.generator = None
 
     def query_encoder(self, head, relation, tail=None, mode='tail-batch'):
@@ -1466,12 +1318,19 @@ class KGEModel(nn.Module):
 
         test_dataset_list = [test_dataloader_head, test_dataloader_tail]
         ranks = []
-        step = 0
-        total_steps = sum([len(dataset) for dataset in test_dataset_list])
 
         with torch.no_grad():
             for test_dataset in test_dataset_list:
-                for positive_sample, negative_sample, filter_bias, mode in test_dataset:
+                # Dùng tqdm bọc dataloader đánh giá thay cho logging.info
+                eval_bar = tqdm(
+                    test_dataset, 
+                    desc='  Evaluating Ranking', 
+                    unit='batch', 
+                    leave=False, 
+                    dynamic_ncols=True,
+                    disable=True # Thêm disable=True để tắt thanh tiến trình evaluation
+                )
+                for positive_sample, negative_sample, filter_bias, mode in eval_bar:
                     if args.cuda:
                         positive_sample = positive_sample.cuda()
                         negative_sample = negative_sample.cuda()
@@ -1488,11 +1347,6 @@ class KGEModel(nn.Module):
                         raise ValueError('mode %s not supported' % mode)
 
                     ranks.extend(ranks_from_score_matrix(score, positive_arg))
-
-                    if step % args.test_log_steps == 0:
-                        logging.info('Evaluating the model... (%d/%d)' % (step, total_steps))
-
-                    step += 1
 
         return rotate_ranking_metrics_from_ranks(ranks)
 
