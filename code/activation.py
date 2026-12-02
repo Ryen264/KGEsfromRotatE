@@ -5,8 +5,9 @@ import torch.nn.functional as F
 
 class ScoreActivation(nn.Module):
     '''
-    Base class for activation functions applied to non-negative distances x >= 0
-    before negating to similarity scores: f(h, r, t) = -h(c_r * d(q, t)).
+    Base class for monotonic activation functions applied to non-negative
+    manifold distances d >= 0 before negating to similarity scores:
+        f(h, r, t) = -h(c_r * d_kappa(q, t))
     '''
     is_identity = False
 
@@ -15,13 +16,8 @@ class ScoreActivation(nn.Module):
 
 
 class IdentityActivation(ScoreActivation):
-    '''
-    No activation (equivalent to h(x) = x).
-    '''
+    '''No activation: h(x) = x.'''
     is_identity = True
-
-    def __init__(self, **kwargs):
-        super().__init__()
 
     def forward(self, dist: torch.Tensor) -> torch.Tensor:
         return dist
@@ -29,20 +25,21 @@ class IdentityActivation(ScoreActivation):
 
 class HanonActivation(ScoreActivation):
     '''
-    Hanon(x) = 1 / (gamma^{-1} + exp(-beta * (x - 0.5)))
-    Nonlinear sigmoid-like function with a hard upper bound at gamma.
+    Hanon(x) = 1 / (gamma^{-1} + exp(-beta * (x - midpoint)))
+    Smooth sigmoid-like saturation bounded above by gamma.
     '''
-    def __init__(self, beta: float = 3.0, gamma: float = 10.0, **kwargs):
+    def __init__(self, beta: float = 3.0, gamma: float = 10.0, midpoint: float = 0.5):
         super().__init__()
         if gamma <= 0:
             raise ValueError(f'Hanon gamma must be > 0, got {gamma}')
         self.beta = float(beta)
         self.gamma = float(gamma)
+        self.midpoint = float(midpoint)
         self.inv_gamma = 1.0 / self.gamma
 
     def forward(self, dist: torch.Tensor) -> torch.Tensor:
         x = dist.clamp_min(0.0)
-        exponent = (-self.beta * (x - 0.5)).clamp(max=50.0)
+        exponent = (-self.beta * (x - self.midpoint)).clamp(max=50.0)
         return 1.0 / (self.inv_gamma + torch.exp(exponent))
 
 
@@ -50,9 +47,9 @@ class HalinActivation(ScoreActivation):
     '''
     Halin(x) = 2x                              if 0 <= x < 1
              = min(beta * (x - 1) + 2, gamma)  if x >= 1
-    Linear piecewise function with a hard upper bound at gamma.
+    Piecewise linear distance shaping capped at gamma.
     '''
-    def __init__(self, beta: float = 10.0, gamma: float = 10.0, **kwargs):
+    def __init__(self, beta: float = 10.0, gamma: float = 10.0):
         super().__init__()
         self.beta = float(beta)
         self.gamma = float(gamma)
@@ -65,11 +62,8 @@ class HalinActivation(ScoreActivation):
 
 
 class ExpScaleActivation(ScoreActivation):
-    '''
-    RotL: h(x) = x * exp(x).
-    Boosts large distances exponentially, which is useful for emphasizing large distances in the loss function.
-    '''
-    def __init__(self, max_x: float = 20.0, **kwargs):
+    '''ExpScale: h(x) = x * exp(x) for emphasizing large distances.'''
+    def __init__(self, max_x: float = 20.0):
         super().__init__()
         self.max_x = float(max_x)
 
@@ -80,10 +74,10 @@ class ExpScaleActivation(ScoreActivation):
 
 class ArctanhActivation(ScoreActivation):
     '''
-    Hyperbolic-inspired: h(x) = 2 * arctanh(x) = ln((1+x)/(1-x)).
-    Requires x in [0, 1); automatically clamps at 1 - eps to avoid NaN in Euclidean space.
+    Hyperbolic-inspired: h(x) = 2 * arctanh(x / scale).
+    Clamps input to [0, 1 - eps] to prevent NaN on flat hyperspheres.
     '''
-    def __init__(self, scale: float = 1.0, eps: float = 1e-6, **kwargs):
+    def __init__(self, scale: float = 1.0, eps: float = 1e-6):
         super().__init__()
         if scale <= 0:
             raise ValueError(f'Arctanh scale must be > 0, got {scale}')
@@ -96,10 +90,8 @@ class ArctanhActivation(ScoreActivation):
 
 
 class TempScaleActivation(ScoreActivation):
-    '''
-    Temperature scaling: h(x) = x / tau
-    '''
-    def __init__(self, temp: float = 0.5, **kwargs):
+    '''Temperature scaling: h(x) = x / tau.'''
+    def __init__(self, temp: float = 0.5):
         super().__init__()
         if temp <= 0:
             raise ValueError(f'Temperature must be > 0, got {temp}')
@@ -110,12 +102,8 @@ class TempScaleActivation(ScoreActivation):
 
 
 class MarginShiftActivation(ScoreActivation):
-    '''
-    Margin-shifted ReLU: h(x) = max(0, x - m).
-    Truncates distances below the margin m to zero, effectively ignoring them in the loss function.
-    Eliminates gradient for pairs that have moved closer than the margin m.
-    '''
-    def __init__(self, margin: float = 0.0, **kwargs):
+    '''Margin-shifted ReLU: h(x) = max(0, x - margin).'''
+    def __init__(self, margin: float = 0.0):
         super().__init__()
         self.margin = float(margin)
 
@@ -141,10 +129,26 @@ def get_score_activation(args) -> ScoreActivation:
         raise ValueError(
             f'Unknown score_activation: {name}. Available: {list(ACTIVATION_REGISTRY.keys())}'
         )
-    return ACTIVATION_REGISTRY[name](
-        beta=getattr(args, 'act_beta', 3.0),
-        gamma=getattr(args, 'act_gamma', 10.0),
-        temp=getattr(args, 'act_temp', 0.5),
-        margin=getattr(args, 'act_margin', 0.0),
-        scale=getattr(args, 'act_scale', 1.0),
-    )
+
+    act_cls = ACTIVATION_REGISTRY[name]
+    if act_cls is IdentityActivation:
+        return act_cls()
+    if act_cls is HanonActivation:
+        return act_cls(
+            beta=getattr(args, 'act_beta', 3.0),
+            gamma=getattr(args, 'act_gamma', 10.0),
+        )
+    if act_cls is HalinActivation:
+        return act_cls(
+            beta=getattr(args, 'act_beta', 10.0),
+            gamma=getattr(args, 'act_gamma', 10.0),
+        )
+    if act_cls is ExpScaleActivation:
+        return act_cls()
+    if act_cls is ArctanhActivation:
+        return act_cls(scale=getattr(args, 'act_scale', 1.0))
+    if act_cls is TempScaleActivation:
+        return act_cls(temp=getattr(args, 'act_temp', 0.5))
+    if act_cls is MarginShiftActivation:
+        return act_cls(margin=getattr(args, 'act_margin', 0.0))
+    return act_cls()

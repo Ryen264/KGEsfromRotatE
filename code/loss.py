@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .space import HyperbolicSpace
+from .space import MatrixSpace, build_space
 
 
 def regularization(model, coeff, p):
@@ -346,7 +346,6 @@ KGAU_UNIFORM_TERMS = [
 
 KGAU_GAMMA_KEY_BY_TERM = {term_key: gamma_key for term_key, gamma_key in KGAU_UNIFORM_TERMS}
 
-
 KGAU_FAMILY_LOSSES = ('kgau', 'kgmau', 'kgmamu')
 
 def is_kgau_family_loss(args):
@@ -372,22 +371,14 @@ def resolve_uniform_pair_chunk_size(n, dim, explicit=256):
     return min(chunk, n)
 
 
-def _normalized_sqdist_block(xi, xj):
-    '''||a-b||^2 for L2-normalized rows via 2 - 2 a·b. Shape [Ci, Cj].'''
-    return (2.0 - 2.0 * (xi @ xj.transpose(0, 1))).clamp_min(0)
-
-
-def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0, is_hyperbolic=False, c=1.0,):
+def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0, space: MatrixSpace = None):
     '''
-    Exact Wang-Isola uniformity: log(mean_{i<j} exp(-t * d(x_i, x_j)^2)).
-    Uses Poincaré geodesic squared distance when is_hyperbolic=True,
-    and L2-normalized spherical squared distance otherwise.
+    Exact Wang-Isola uniformity: log(mean_{i<j} exp(-t * d_\kappa(x_i, x_j)^2))
+    computed uniformly via MatrixSpace.
     '''
-    if is_hyperbolic:
-        sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
-        x = HyperbolicSpace.normalize(x, maxnorm=(1.0 - 1e-5) / sqrt_c)
-    else:
-        x = F.normalize(x, dim=-1)
+    if space is None:
+        space = MatrixSpace(block_size=1, curvature=0.0)
+    x = space.project_manifold(x)
 
     n = x.size(0)
     if n < 2:
@@ -403,10 +394,7 @@ def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0, is_hyperbolic
         for j0 in range(i0, n, chunk):
             j1 = min(j0 + chunk, n)
             xj = x[j0:j1]
-            if is_hyperbolic:
-                sq = HyperbolicSpace.pairwise_sqdist(xi, xj, c=c)
-            else:
-                sq = _normalized_sqdist_block(xi, xj)
+            sq = space.pairwise_sqdist(xi, xj)
             if i0 == j0:
                 tri = torch.triu(
                     torch.ones(i1 - i0, j1 - j0, device=x.device, dtype=torch.bool),
@@ -421,16 +409,15 @@ def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0, is_hyperbolic
     return (sum_exp / max(count, 1)).log()
 
 
-def chunked_pairwise_margin_uniformity(x, uniform_margin=2.0, uniform_t=4, pair_chunk_size=0, is_hyperbolic=False, c=1.0,):
+def chunked_pairwise_margin_uniformity(x, uniform_margin=2.0, uniform_t=4, pair_chunk_size=0, space: MatrixSpace = None):
     '''
     Exact soft-margin uniformity:
-    log(mean_{i<j} exp(t * ReLU(m - d(x_i, x_j)^2))).
+    log(mean_{i<j} exp(t * ReLU(m - d_\kappa(x_i, x_j)^2)))
+    computed uniformly via MatrixSpace.
     '''
-    if is_hyperbolic:
-        sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
-        x = HyperbolicSpace.normalize(x, maxnorm=(1.0 - 1e-5) / sqrt_c)
-    else:
-        x = F.normalize(x, dim=-1)
+    if space is None:
+        space = MatrixSpace(block_size=1, curvature=0.0)
+    x = space.project_manifold(x)
 
     n = x.size(0)
     if n < 2:
@@ -446,10 +433,7 @@ def chunked_pairwise_margin_uniformity(x, uniform_margin=2.0, uniform_t=4, pair_
         for j0 in range(i0, n, chunk):
             j1 = min(j0 + chunk, n)
             xj = x[j0:j1]
-            if is_hyperbolic:
-                sq = HyperbolicSpace.pairwise_sqdist(xi, xj, c=c)
-            else:
-                sq = _normalized_sqdist_block(xi, xj)
+            sq = space.pairwise_sqdist(xi, xj)
             if i0 == j0:
                 tri = torch.triu(
                     torch.ones(i1 - i0, j1 - j0, device=x.device, dtype=torch.bool),
@@ -462,7 +446,6 @@ def chunked_pairwise_margin_uniformity(x, uniform_margin=2.0, uniform_t=4, pair_
             count += vals.numel()
 
     return (sum_exp / max(count, 1)).log()
-
 
 def get_kgau_uniform_embeddings(head, relation, tail, query_e, target_e, term_key):
     if term_key == 'query':
@@ -624,29 +607,31 @@ def set_optimizer_learning_rates(optimizer, lr, gamma_lr=None, rel_ratio_lr=None
 class BaseKGAULoss(KGELoss):
     '''
     Base class for KGAU family losses. 
-    Handles uniform terms computation, logging, and regularization.
-    Subclasses must implement `compute_alignment` and `compute_uniformity`.
+    Handles uniform terms computation, logging, and regularization
+    through the unified MatrixSpace interface.
     '''
-    def _is_hyperbolic(self, model):
-        if model is None:
-            return False
-        scorer = getattr(model, 'kge_scorer', None)
-        return getattr(scorer, 'space', None) is HyperbolicSpace or getattr(model, 'model_name', '') in ('MuRP', 'AttH')
+    def __init__(self, args):
+        super().__init__(args)
+        self._default_space = build_space(args)
 
-    def _get_curvature(self, model):
-        scorer = getattr(model, 'kge_scorer', None)
-        return getattr(scorer, 'c', 1.0)
+    def _get_space(self, model) -> MatrixSpace:
+        if model is not None:
+            if isinstance(getattr(model, 'space', None), MatrixSpace):
+                return model.space
+            scorer = getattr(model, 'kge_scorer', None)
+            if isinstance(getattr(scorer, 'space', None), MatrixSpace):
+                return scorer.space
+            if hasattr(scorer, 'c'):
+                c = scorer.c
+                c_val = float(c.item()) if isinstance(c, torch.Tensor) else float(c)
+                return MatrixSpace(block_size=1, curvature=-abs(c_val))
+        return self._default_space
 
     def _pairwise_distance(self, query_e, target_e, model):
-        if self._is_hyperbolic(model):
-            c = self._get_curvature(model)
-            sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
-            maxnorm = (1.0 - 1e-5) / sqrt_c
-            q_h = HyperbolicSpace.normalize(query_e, maxnorm=maxnorm)
-            t_h = HyperbolicSpace.normalize(target_e, maxnorm=maxnorm)
-            return HyperbolicSpace.geodesic_distance(q_h, t_h, c=c)
-        x, y = F.normalize(query_e, dim=-1), F.normalize(target_e, dim=-1)
-        return F.pairwise_distance(x, y, p=2, eps=1e-8)
+        space = self._get_space(model)
+        q_m = space.project_manifold(query_e)
+        t_m = space.project_manifold(target_e)
+        return space.geodesic_distance(q_m, t_m)
 
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         raise NotImplementedError
@@ -669,7 +654,7 @@ class BaseKGAULoss(KGELoss):
             dist = model.get_rel_ratio(relation_idx) * dist
         return model.score_activation(dist)
 
-    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
+    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         raise NotImplementedError
 
     def _pair_chunk_size(self):
@@ -682,8 +667,7 @@ class BaseKGAULoss(KGELoss):
         epoch = getattr(self.args, 'current_epoch', 0)
         learnable = is_learnable_kgau_gammas(self.args)
         controller = UniGammaController(self.args) if learnable else None
-        is_hyp = self._is_hyperbolic(model)
-        c = self._get_curvature(model)
+        space = self._get_space(model)
 
         for term_key, gamma_key in KGAU_UNIFORM_TERMS:
             gamma_init = getattr(self.args, gamma_key, 0.0)
@@ -692,12 +676,15 @@ class BaseKGAULoss(KGELoss):
             embeddings = get_kgau_uniform_embeddings(
                 head, relation, tail, query_e, target_e, term_key,
             )
-            if is_hyp and getattr(model, 'model_name', '') == 'AttH' and term_key in ('head', 'tail', 'entity'):
-                embeddings = HyperbolicSpace.expmap0(embeddings, c=c)
-            
+            if (
+                not space.is_flat
+                and (getattr(model, 'tangent_entities', False) or getattr(model, 'model_name', '') == 'AttH')
+                and term_key in ('head', 'tail', 'entity')
+            ):
+                embeddings = space.expmap0(embeddings)
+
             # Dynamic dispatch to the specific uniformity calculation of the subclass
-            uniform_val = self.compute_uniformity(embeddings, is_hyperbolic=is_hyp, c=c)
-            
+            uniform_val = self.compute_uniformity(embeddings, space=space)            
             if learnable:
                 gamma_weight = controller.effective_gamma(model, term_key, epoch)
             else:
@@ -785,11 +772,11 @@ class KGAULoss(BaseKGAULoss):
         align_term = dist.pow(align_alpha)
         return self._apply_rel_ratio(align_term, relation_idx, model).mean()
 
-    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
+    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         uniform_t = getattr(self.args, 'uniform_t', 4)
         return chunked_pairwise_uniformity(
             embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
-            is_hyperbolic=is_hyperbolic, c=c,
+            space=space,
         )
 
 
@@ -806,11 +793,11 @@ class KGmAULoss(BaseKGAULoss):
         align_term = F.relu(dist - align_margin).pow(2)
         return self._apply_rel_ratio(align_term, relation_idx, model).mean()
 
-    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
+    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         uniform_t = getattr(self.args, 'uniform_t', 4)
         return chunked_pairwise_uniformity(
             embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
-            is_hyperbolic=is_hyperbolic, c=c,
+            space=space,
         )
 
 
@@ -827,13 +814,13 @@ class KGmAmULoss(BaseKGAULoss):
         align_term = F.relu(dist - align_margin).pow(2)
         return self._apply_rel_ratio(align_term, relation_idx, model).mean()
 
-    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
+    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         uniform_t = getattr(self.args, 'uniform_t', 4)
         uniform_margin = getattr(self.args, 'uniform_margin', 2.0)
         return chunked_pairwise_margin_uniformity(
             embeddings, uniform_margin=uniform_margin, uniform_t=uniform_t,
             pair_chunk_size=self._pair_chunk_size(),
-            is_hyperbolic=is_hyperbolic, c=c,
+            space=space,
         )
 
 

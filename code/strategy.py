@@ -493,18 +493,6 @@ class KvsAll(AllNegStrategy):
             negative_score = torch.where(pad_mask, fill, negative_score)
         return positive_score, negative_score
 
-    def prepare_multilabel_batch(self, batch, model):
-        '''Full [B, E] scores and multi-hot labels for multi-label BCE/CE.'''
-        positive_sample, label_matrix, subsampling_weight, mode = batch
-        if self.args.cuda:
-            positive_sample = positive_sample.cuda()
-            label_matrix = label_matrix.cuda()
-            subsampling_weight = subsampling_weight.cuda()
-
-        all_scores = self._score_all_entities(model, positive_sample, mode)
-        labels = self._labels_for_loss(all_scores, positive_sample, label_matrix, mode)
-        return all_scores, labels, subsampling_weight, positive_sample, mode
-
 
 # ---------------------------------------------------------------------------
 # Datasets for Bernoulli / AllNeg / KGAU
