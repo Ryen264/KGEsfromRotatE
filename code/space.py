@@ -199,22 +199,43 @@ class HyperbolicSpace(BaseSpace):
         return torch.where(norm > maxnorm, projected, x)
 
     @staticmethod
-    def distance(q, y, c=1.0, **kwargs):
+    def geodesic_distance(q, y, c=1.0, **kwargs):
         """
-        Compute the Poincaré distance between two points.
-        Formula: d_c(u, v) = (2 / sqrt(c)) * artanh(sqrt(c) * ||-u (+) v||)
+        Compute first-order Poincaré geodesic distance d_c(q, y).
         """
-        # Xử lý an toàn cho c dù là float hay tensor (để không đứt gradient của AttH)
         sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
-        
         mobius_sum = HyperbolicSpace.mobius_add(-q, y, c)
         norm_sum = torch.norm(mobius_sum, p=2, dim=-1)
-        
-        # Clamp cẩn thận để tránh NaN ở biên của hàm artanh
-        arg = torch.clamp(sqrt_c * norm_sum, 1e-10, 1 - 1e-5)
-        dist = (2.0 / sqrt_c) * HyperbolicSpace.artanh(arg)
-        
-        return dist ** 2  # Trả về khoảng cách bình phương (sqdist) theo thiết kế cũ
+        arg = torch.clamp(sqrt_c * norm_sum, 1e-10, 1.0 - 1e-5)
+        return (2.0 / sqrt_c) * HyperbolicSpace.artanh(arg)
+
+    @staticmethod
+    def distance(q, y, c=1.0, **kwargs):
+        """
+        Compute squared Poincaré distance d_c(q, y)^2 for MuRP/AttH scoring.
+        """
+        dist = HyperbolicSpace.geodesic_distance(q, y, c=c, **kwargs)
+        return dist ** 2
+
+    @staticmethod
+    def pairwise_sqdist(xi, xj, c=1.0):
+        """
+        Compute pairwise squared Poincaré distance d_c(xi_a, xj_b)^2 of shape [Ci, Cj]
+        using the closed-form arccosh identity without allocating [Ci, Cj, D].
+        """
+        sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
+        maxnorm = (1.0 - 1e-5) / sqrt_c
+        xi = HyperbolicSpace.normalize(xi, maxnorm=maxnorm)
+        xj = HyperbolicSpace.normalize(xj, maxnorm=maxnorm)
+
+        sq_xi = (xi * xi).sum(dim=-1, keepdim=True)  # [Ci, 1]
+        sq_xj = (xj * xj).sum(dim=-1, keepdim=True)  # [Cj, 1]
+        eucl_sq = (sq_xi + sq_xj.transpose(0, 1) - 2.0 * (xi @ xj.transpose(0, 1))).clamp_min(0.0)
+
+        denom = ((1.0 - c * sq_xi) * (1.0 - c * sq_xj.transpose(0, 1))).clamp_min(1e-10)
+        z = (1.0 + (2.0 * c * eucl_sq) / denom).clamp_min(1.0 + 1e-6)
+        dist = (1.0 / sqrt_c) * torch.acosh(z)
+        return dist ** 2
 
     @staticmethod
     def inner_product(q, y):

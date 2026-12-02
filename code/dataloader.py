@@ -1,3 +1,7 @@
+"""
+DataLoader for Knowledge Graph Embedding models.
+"""
+
 import numpy as np
 import torch
 

@@ -1,7 +1,9 @@
-"""Metrics for evaluating Knowledge Graph Embedding models.
+"""
+Metrics for evaluating KGE models.
 
-Includes ranking metrics for Link Prediction
-and classification metrics for Triple Classification tasks.
+Includes:
+1. Ranking metrics for Link Prediction
+2. Classification metrics for Triple Classification
 """
 
 from typing import List, Sequence, Tuple
@@ -134,20 +136,22 @@ def link_prediction_metrics(ranks):
 
 
 # =============================================================================
-# Classification Metrics (Value / Triple Classification)
+# Classification Metrics (Triple Classification)
 # =============================================================================
 
 def classification_metrics(y_true, y_pred, y_prob=None, zero_division=0):
-    """Compute standard binary classification metrics for Value Classification."""
+    """Compute standard binary classification metrics for Triple Classification."""
     y_true = np.asarray(y_true)
     y_pred = np.asarray(y_pred)
     unique_classes = np.unique(y_true)
 
+    acc = float(accuracy_score(y_true, y_pred)) if y_true.size > 0 else 0.0
     metrics = {
-        'accuracy': accuracy_score(y_true, y_pred),
-        'precision': precision_score(y_true, y_pred, zero_division=zero_division),
-        'recall': recall_score(y_true, y_pred, zero_division=zero_division),
-        'f1': f1_score(y_true, y_pred, zero_division=zero_division),
+        'accuracy': acc,
+        'acc': acc,
+        'precision': float(precision_score(y_true, y_pred, zero_division=zero_division)),
+        'recall': float(recall_score(y_true, y_pred, zero_division=zero_division)),
+        'f1': float(f1_score(y_true, y_pred, zero_division=zero_division)),
     }
 
     if y_prob is None or unique_classes.size < 2:
@@ -155,13 +159,14 @@ def classification_metrics(y_true, y_pred, y_prob=None, zero_division=0):
         metrics['pr_auc'] = 0.0
         return metrics
 
+    y_prob = np.asarray(y_prob)
     try:
-        metrics['roc_auc'] = roc_auc_score(y_true, y_prob)
+        metrics['roc_auc'] = float(roc_auc_score(y_true, y_prob))
     except ValueError:
         metrics['roc_auc'] = 0.0
 
     try:
-        metrics['pr_auc'] = average_precision_score(y_true, y_prob)
+        metrics['pr_auc'] = float(average_precision_score(y_true, y_prob))
     except ValueError:
         metrics['pr_auc'] = 0.0
 

@@ -14,6 +14,7 @@
   "double_relation_embedding": false,
   "regularization_coeff": 5e-06,
   "regularization_p": 3,
+  "norm_p": 1,
   "uniform_t": 2,
   "uniform_pair_chunk_size": 256,
   "uniform_gamma_q": 1.0,

@@ -10,6 +10,10 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+try:
+    from code.activation import get_score_activation
+except ImportError:
+    from activation import get_score_activation
 from code.model import KGEModel, resolve_score_mode
 from code.loss import UniGammaController, build_training_optimizer, is_learnable_kgau_gammas, set_optimizer_learning_rates, update_kgau_gamma_schedule
 from code.strategy import get_strategy, resolve_strategy_name
@@ -83,6 +87,21 @@ def parse_args(args=None):
     parser.add_argument('-rp', '--regularization_p', default=3, type=int)
     parser.add_argument('--norm_p', default=None, type=float,
                         help='Norm p for Lp normalization of embeddings (default: None, no normalization)')
+    parser.add_argument('--use_rel_ratio', action='store_true',
+                        help='Use learnable relation-specific scalar c_r')
+    parser.add_argument('--rel_ratio_lr', type=float, default=None)
+    parser.add_argument('--rel_ratio_reg_coeff', type=float, default=0.1)
+    parser.add_argument('--score_activation', type=str, default='none',
+                    choices=['none', 'identity', 'hanon', 'halin', 'xex', 'arctanh', 'temp', 'relu_shift'])
+    parser.add_argument('--act_beta', type=float, default=3.0)
+    parser.add_argument('--act_gamma', type=float, default=10.0)
+    parser.add_argument('--act_temp', type=float, default=0.5)
+    parser.add_argument('--act_margin', type=float, default=0.0)
+    parser.add_argument('--act_scale', type=float, default=1.0)
+    parser.add_argument('--act_train_only', action='store_true', default=True)
+    parser.add_argument('--no_act_train_only', action='store_false', dest='act_train_only')
+    parser.add_argument('--act_pos_square', action='store_true', default=False)
+
     parser.add_argument('--test_batch_size', default=4, type=int)
     parser.add_argument('--uni_weight', action='store_true')
     
@@ -175,6 +194,15 @@ def override_config(args):
     args.dim = argparse_dict['dim']
     args.test_batch_size = argparse_dict.get('test_batch_size', 4)    
     args.norm_p = argparse_dict.get('norm_p', None)
+    args.use_rel_ratio = argparse_dict.get('use_rel_ratio', False)
+    args.score_activation = argparse_dict.get('score_activation', 'none')
+    args.act_beta = argparse_dict.get('act_beta', 3.0)
+    args.act_gamma = argparse_dict.get('act_gamma', 10.0)
+    args.act_temp = argparse_dict.get('act_temp', 0.5)
+    args.act_margin = argparse_dict.get('act_margin', 0.0)
+    args.act_scale = argparse_dict.get('act_scale', 1.0)
+    args.act_train_only = argparse_dict.get('act_train_only', True)
+    args.act_pos_square = argparse_dict.get('act_pos_square', False)
 
 
 def save_model(model, optimizer, save_variable_list, args, checkpoint_name='checkpoint'):
@@ -335,6 +363,7 @@ def main(args):
     max_steps_internal = args.epochs * steps_per_epoch_val
     all_true_triples = train_triples + valid_triples + test_triples
     
+    score_activation = get_score_activation(args)
     kge_model = KGEModel(
         model_name=args.model,
         nentity=nentity,
@@ -344,7 +373,10 @@ def main(args):
         double_entity_embedding=args.double_entity_embedding,
         double_relation_embedding=args.double_relation_embedding,
         score_mode=resolve_score_mode(args),
-        norm_p=getattr(args, 'norm_p', None)
+        norm_p=getattr(args, 'norm_p', None),
+        use_rel_ratio=getattr(args, 'use_rel_ratio', False),
+        score_activation=score_activation,
+        act_train_only=getattr(args, 'act_train_only', True)
     )
     
     if args.cuda:
@@ -459,10 +491,15 @@ def main(args):
                 if step >= warm_up_steps_internal:
                     current_learning_rate = current_learning_rate / 10
                     tqdm.write(f'Change learning_rate to {current_learning_rate} at epoch {epoch}')
-                    if is_learnable_kgau_gammas(args) and len(optimizer.param_groups) > 1:
+                    if len(optimizer.param_groups) > 1:
+                        lr_scale = current_learning_rate / args.learning_rate
+                        custom_rel_lr = getattr(args, 'rel_ratio_lr', None)
+                        scaled_rel_lr = (custom_rel_lr * lr_scale) if custom_rel_lr is not None else (0.05 * current_learning_rate)
                         set_optimizer_learning_rates(
-                            optimizer, current_learning_rate,
-                            getattr(args, 'log_kgau_gamma_lr', None) or current_learning_rate,
+                            optimizer,
+                            current_learning_rate,
+                            gamma_lr=getattr(args, 'log_kgau_gamma_lr', None) or current_learning_rate,
+                            rel_ratio_lr=scaled_rel_lr,
                         )
                     else:
                         for group in optimizer.param_groups:
@@ -560,7 +597,7 @@ def main(args):
         f.write(f"Hit@1: {test_lp.get('HITS@1', 0):.4f}\n")
         f.write(f"Hit@3: {test_lp.get('HITS@3', 0):.4f}\n")
         f.write(f"Hit@10: {test_lp.get('HITS@10', 0):.4f}\n")
-        f.write(f"Acc: {test_tc.get('acc', 0):.4f}\n")
+        f.write(f"Acc: {test_tc.get('accuracy', test_tc.get('acc', 0)):.4f}\n")
         f.write(f"F1: {test_tc.get('f1', 0):.4f}\n")
         f.write(f"PR-AUC: {test_tc.get('pr_auc', 0):.4f}\n")
         f.write(f"ROC-AUC: {test_tc.get('roc_auc', 0):.4f}\n")
@@ -572,7 +609,7 @@ def main(args):
         f.write(f"Valid Hit@1: {valid_lp.get('HITS@1', 0):.4f}\n")
         f.write(f"Valid Hit@3: {valid_lp.get('HITS@3', 0):.4f}\n")
         f.write(f"Valid Hit@10: {valid_lp.get('HITS@10', 0):.4f}\n")
-        f.write(f"Valid Acc: {valid_tc.get('acc', 0):.4f}\n")
+        f.write(f"Valid Acc: {valid_tc.get('accuracy', valid_tc.get('acc', 0)):.4f}\n")
         f.write(f"Valid F1: {valid_tc.get('f1', 0):.4f}\n")
         f.write(f"Valid PR-AUC: {valid_tc.get('pr_auc', 0):.4f}\n")
         f.write(f"Valid ROC-AUC: {valid_tc.get('roc_auc', 0):.4f}\n")

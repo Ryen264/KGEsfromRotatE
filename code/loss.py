@@ -1,6 +1,22 @@
+"""
+Loss functions for training KGE models.
+
+Includes:
+1. Squared Error Loss
+2. Pointwise Hinge Loss
+3. Binary Cross-Entropy Loss
+4. Margin Ranking Loss
+5. Bayesian Personalized Ranking Loss
+6. Cross-Entropy Loss
+7. Self-Adversarial Negative Sampling Loss
+8. KGAU family losses (KGAU, KGMau, KGMamu)
+"""
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .space import HyperbolicSpace
 
 
 def regularization(model, coeff, p):
@@ -361,14 +377,18 @@ def _normalized_sqdist_block(xi, xj):
     return (2.0 - 2.0 * (xi @ xj.transpose(0, 1))).clamp_min(0)
 
 
-def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0):
+def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0, is_hyperbolic=False, c=1.0,):
     '''
-    Exact Wang-Isola uniformity: log(mean_{i<j} exp(-t ||x_i-x_j||^2)).
+    Exact Wang-Isola uniformity: log(mean_{i<j} exp(-t * d(x_i, x_j)^2)).
+    Uses Poincaré geodesic squared distance when is_hyperbolic=True,
+    and L2-normalized spherical squared distance otherwise.
+    '''
+    if is_hyperbolic:
+        sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
+        x = HyperbolicSpace.normalize(x, maxnorm=(1.0 - 1e-5) / sqrt_c)
+    else:
+        x = F.normalize(x, dim=-1)
 
-    Same pairs as torch.pdist, but accumulates over [C,C] blocks so peak memory
-    stays O(C^2 + n·D) instead of pdist's backward spike ~O(n^2·D).
-    '''
-    x = F.normalize(x, dim=-1)
     n = x.size(0)
     if n < 2:
         return (x * 0).sum()
@@ -383,7 +403,10 @@ def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0):
         for j0 in range(i0, n, chunk):
             j1 = min(j0 + chunk, n)
             xj = x[j0:j1]
-            sq = _normalized_sqdist_block(xi, xj)
+            if is_hyperbolic:
+                sq = HyperbolicSpace.pairwise_sqdist(xi, xj, c=c)
+            else:
+                sq = _normalized_sqdist_block(xi, xj)
             if i0 == j0:
                 tri = torch.triu(
                     torch.ones(i1 - i0, j1 - j0, device=x.device, dtype=torch.bool),
@@ -398,14 +421,17 @@ def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0):
     return (sum_exp / max(count, 1)).log()
 
 
-def chunked_pairwise_margin_uniformity(
-    x, uniform_margin=2.0, uniform_t=4, pair_chunk_size=0,
-):
+def chunked_pairwise_margin_uniformity(x, uniform_margin=2.0, uniform_t=4, pair_chunk_size=0, is_hyperbolic=False, c=1.0,):
     '''
     Exact soft-margin uniformity:
-    log(mean_{i<j} exp(t * ReLU(m - ||x_i-x_j||^2))).
+    log(mean_{i<j} exp(t * ReLU(m - d(x_i, x_j)^2))).
     '''
-    x = F.normalize(x, dim=-1)
+    if is_hyperbolic:
+        sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
+        x = HyperbolicSpace.normalize(x, maxnorm=(1.0 - 1e-5) / sqrt_c)
+    else:
+        x = F.normalize(x, dim=-1)
+
     n = x.size(0)
     if n < 2:
         return (x * 0).sum()
@@ -420,7 +446,10 @@ def chunked_pairwise_margin_uniformity(
         for j0 in range(i0, n, chunk):
             j1 = min(j0 + chunk, n)
             xj = x[j0:j1]
-            sq = _normalized_sqdist_block(xi, xj)
+            if is_hyperbolic:
+                sq = HyperbolicSpace.pairwise_sqdist(xi, xj, c=c)
+            else:
+                sq = _normalized_sqdist_block(xi, xj)
             if i0 == j0:
                 tri = torch.triu(
                     torch.ones(i1 - i0, j1 - j0, device=x.device, dtype=torch.bool),
@@ -551,35 +580,45 @@ def build_training_optimizer(model, args):
 
     OptClass = get_optimizer_class(opt_name)
 
-    if not is_learnable_kgau_gammas(args):
-        return OptClass(
-            filter(lambda p: p.requires_grad, model.parameters()),
-            lr=lr,
-        )
-
-    # ĐẢM BẢO khởi tạo các learnable parameters TRƯỚC khi optimizer thu thập params
-    UniGammaController(args).ensure_model_params(model)
+    if is_learnable_kgau_gammas(args):
+        # ĐẢM BẢO khởi tạo các learnable parameters TRƯỚC khi optimizer thu thập params
+        UniGammaController(args).ensure_model_params(model)
 
     gamma_lr = getattr(args, 'log_kgau_gamma_lr', None) or lr
+    rel_ratio_lr = getattr(args, 'rel_ratio_lr', None) or (0.05 * lr)
+
     embedding_params = []
     gamma_params = []
+    rel_ratio_params = []
+
     for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
         if name.startswith('kgau_log_gamma_adj.'):
             gamma_params.append(param)
+        elif name == 'raw_rel_ratio':
+            rel_ratio_params.append(param)
         else:
             embedding_params.append(param)
-            
-    param_groups = [{'params': embedding_params, 'lr': lr}]
+
+    param_groups = [{'params': embedding_params, 'lr': lr, 'name': 'embeddings'}]
     if gamma_params:
-        param_groups.append({'params': gamma_params, 'lr': gamma_lr})
-        
+        param_groups.append({'params': gamma_params, 'lr': gamma_lr, 'name': 'gamma'})
+    if rel_ratio_params:
+        param_groups.append({'params': rel_ratio_params, 'lr': rel_ratio_lr, 'name': 'rel_ratio'})
+
     return OptClass(param_groups)
 
 
-def set_optimizer_learning_rates(optimizer, lr, gamma_lr=None):
-    optimizer.param_groups[0]['lr'] = lr
-    if len(optimizer.param_groups) > 1:
-        optimizer.param_groups[1]['lr'] = gamma_lr if gamma_lr is not None else lr
+def set_optimizer_learning_rates(optimizer, lr, gamma_lr=None, rel_ratio_lr=None):
+    for group in optimizer.param_groups:
+        g_name = group.get('name', 'embeddings')
+        if g_name == 'gamma':
+            group['lr'] = gamma_lr if gamma_lr is not None else lr
+        elif g_name == 'rel_ratio':
+            group['lr'] = rel_ratio_lr if rel_ratio_lr is not None else (0.05 * lr)
+        else:
+            group['lr'] = lr
 
 
 class BaseKGAULoss(KGELoss):
@@ -588,10 +627,49 @@ class BaseKGAULoss(KGELoss):
     Handles uniform terms computation, logging, and regularization.
     Subclasses must implement `compute_alignment` and `compute_uniformity`.
     '''
-    def compute_alignment(self, query_e, target_e):
+    def _is_hyperbolic(self, model):
+        if model is None:
+            return False
+        scorer = getattr(model, 'kge_scorer', None)
+        return getattr(scorer, 'space', None) is HyperbolicSpace or getattr(model, 'model_name', '') in ('MuRP', 'AttH')
+
+    def _get_curvature(self, model):
+        scorer = getattr(model, 'kge_scorer', None)
+        return getattr(scorer, 'c', 1.0)
+
+    def _pairwise_distance(self, query_e, target_e, model):
+        if self._is_hyperbolic(model):
+            c = self._get_curvature(model)
+            sqrt_c = c ** 0.5 if isinstance(c, (int, float)) else torch.sqrt(c.clamp_min(1e-15))
+            maxnorm = (1.0 - 1e-5) / sqrt_c
+            q_h = HyperbolicSpace.normalize(query_e, maxnorm=maxnorm)
+            t_h = HyperbolicSpace.normalize(target_e, maxnorm=maxnorm)
+            return HyperbolicSpace.geodesic_distance(q_h, t_h, c=c)
+        x, y = F.normalize(query_e, dim=-1), F.normalize(target_e, dim=-1)
+        return F.pairwise_distance(x, y, p=2, eps=1e-8)
+
+    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         raise NotImplementedError
 
-    def compute_uniformity(self, embeddings):
+    def _apply_rel_ratio(self, align_term, relation_idx, model):
+        if getattr(model, 'use_rel_ratio', False) and relation_idx is not None:
+            c_r = model.get_rel_ratio(relation_idx)  # [B]
+            return c_r * align_term
+        return align_term
+
+    def _has_active_score_activation(self, model):
+        return (
+            model is not None
+            and hasattr(model, 'has_active_score_activation')
+            and model.has_active_score_activation()
+        )
+
+    def _activate_distance(self, dist, relation_idx, model):
+        if getattr(model, 'use_rel_ratio', False) and relation_idx is not None:
+            dist = model.get_rel_ratio(relation_idx) * dist
+        return model.score_activation(dist)
+
+    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
         raise NotImplementedError
 
     def _pair_chunk_size(self):
@@ -604,6 +682,8 @@ class BaseKGAULoss(KGELoss):
         epoch = getattr(self.args, 'current_epoch', 0)
         learnable = is_learnable_kgau_gammas(self.args)
         controller = UniGammaController(self.args) if learnable else None
+        is_hyp = self._is_hyperbolic(model)
+        c = self._get_curvature(model)
 
         for term_key, gamma_key in KGAU_UNIFORM_TERMS:
             gamma_init = getattr(self.args, gamma_key, 0.0)
@@ -612,9 +692,11 @@ class BaseKGAULoss(KGELoss):
             embeddings = get_kgau_uniform_embeddings(
                 head, relation, tail, query_e, target_e, term_key,
             )
+            if is_hyp and getattr(model, 'model_name', '') == 'AttH' and term_key in ('head', 'tail', 'entity'):
+                embeddings = HyperbolicSpace.expmap0(embeddings, c=c)
             
             # Dynamic dispatch to the specific uniformity calculation of the subclass
-            uniform_val = self.compute_uniformity(embeddings)
+            uniform_val = self.compute_uniformity(embeddings, is_hyperbolic=is_hyp, c=c)
             
             if learnable:
                 gamma_weight = controller.effective_gamma(model, term_key, epoch)
@@ -636,12 +718,14 @@ class BaseKGAULoss(KGELoss):
 
         return uniform_loss_sum, uniform_count, uniform_log
 
-    def calculate_loss(self, head, relation, tail, model, mode):
+    def calculate_loss(self, head, relation, tail, model, mode, relation_idx=None):
         query_e = model.query_encoder(head, relation, tail, mode=mode)
         target_e = model.target_encoder(tail, head=head, relation=relation, mode=mode)
         
         # Dynamic dispatch to the specific alignment calculation of the subclass
-        align_loss = self.compute_alignment(query_e, target_e)
+        align_loss = self.compute_alignment(
+            query_e, target_e, relation_idx=relation_idx, model=model
+        )
 
         uniform_loss_sum, uniform_count, uniform_log = self._compute_uniform_terms(
             head, relation, tail, query_e, target_e, model,
@@ -660,9 +744,22 @@ class BaseKGAULoss(KGELoss):
         if regularization_term is not None:
             loss = loss + regularization_term
 
+        rel_ratio_log = {}
+        if getattr(model, 'use_rel_ratio', False):
+            c_r_all = model.get_all_rel_ratios()
+            rel_ratio_reg_coeff = getattr(self.args, 'rel_ratio_reg_coeff', 0.1)
+            if rel_ratio_reg_coeff > 0:
+                rel_ratio_reg = rel_ratio_reg_coeff * (c_r_all - 1.0).pow(2).mean()
+                loss = loss + rel_ratio_reg
+                rel_ratio_log['rel_ratio_reg'] = rel_ratio_reg.item()
+            with torch.no_grad():
+                rel_ratio_log['c_r_min'] = c_r_all.min().item()
+                rel_ratio_log['c_r_max'] = c_r_all.max().item()
+
         log = {
             **regularization_log,
             **uniform_log,
+            **rel_ratio_log,
             'align_loss': align_loss.item(),
             'uniform_loss': uniform_loss_val,
             'loss': loss.item(),
@@ -678,47 +775,65 @@ class BaseKGAULoss(KGELoss):
 
 class KGAULoss(BaseKGAULoss):
     '''L = alignment_loss + Avg(uniformity_loss)_terms + regularization'''
-    def compute_alignment(self, query_e, target_e):
+    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         align_alpha = getattr(self.args, 'align_alpha', 2.0)
-        x, y = F.normalize(query_e, dim=-1), F.normalize(target_e, dim=-1)
-        return (x - y).norm(p=2, dim=1).pow(align_alpha).mean()
+        dist = self._pairwise_distance(query_e, target_e, model)
+        if self._has_active_score_activation(model):
+            act_dist = self._activate_distance(dist, relation_idx, model)
+            align_term = act_dist.pow(2) if getattr(self.args, 'act_pos_square', False) else act_dist
+            return align_term.mean()
+        align_term = dist.pow(align_alpha)
+        return self._apply_rel_ratio(align_term, relation_idx, model).mean()
 
-    def compute_uniformity(self, embeddings):
+    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
         uniform_t = getattr(self.args, 'uniform_t', 4)
         return chunked_pairwise_uniformity(
             embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
+            is_hyperbolic=is_hyperbolic, c=c,
         )
 
 
 class KGmAULoss(BaseKGAULoss):
     '''L = margin_alignment_loss + Avg(uniformity_loss)_terms + regularization'''
-    def compute_alignment(self, query_e, target_e):
+    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         align_margin = getattr(self.args, 'align_margin', 0.0)
-        x, y = F.normalize(query_e, dim=-1), F.normalize(target_e, dim=-1)
-        l2_distance = torch.norm(x - y, p=2, dim=1)
-        return F.relu(l2_distance - align_margin).pow(2).mean()
+        dist = self._pairwise_distance(query_e, target_e, model)
+        if self._has_active_score_activation(model):
+            act_dist = self._activate_distance(dist, relation_idx, model)
+            shifted = F.relu(act_dist - align_margin)
+            align_term = shifted.pow(2) if getattr(self.args, 'act_pos_square', False) else shifted
+            return align_term.mean()
+        align_term = F.relu(dist - align_margin).pow(2)
+        return self._apply_rel_ratio(align_term, relation_idx, model).mean()
 
-    def compute_uniformity(self, embeddings):
+    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
         uniform_t = getattr(self.args, 'uniform_t', 4)
         return chunked_pairwise_uniformity(
             embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
+            is_hyperbolic=is_hyperbolic, c=c,
         )
 
 
 class KGmAmULoss(BaseKGAULoss):
     '''L = margin_alignment_loss + Avg(soft_margin_uniformity)_terms + regularization'''
-    def compute_alignment(self, query_e, target_e):
+    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         align_margin = getattr(self.args, 'align_margin', 0.0)
-        x, y = F.normalize(query_e, dim=-1), F.normalize(target_e, dim=-1)
-        l2_distance = torch.norm(x - y, p=2, dim=1)
-        return F.relu(l2_distance - align_margin).pow(2).mean()
+        dist = self._pairwise_distance(query_e, target_e, model)
+        if self._has_active_score_activation(model):
+            act_dist = self._activate_distance(dist, relation_idx, model)
+            shifted = F.relu(act_dist - align_margin)
+            align_term = shifted.pow(2) if getattr(self.args, 'act_pos_square', False) else shifted
+            return align_term.mean()
+        align_term = F.relu(dist - align_margin).pow(2)
+        return self._apply_rel_ratio(align_term, relation_idx, model).mean()
 
-    def compute_uniformity(self, embeddings):
+    def compute_uniformity(self, embeddings, is_hyperbolic=False, c=1.0):
         uniform_t = getattr(self.args, 'uniform_t', 4)
         uniform_margin = getattr(self.args, 'uniform_margin', 2.0)
         return chunked_pairwise_margin_uniformity(
             embeddings, uniform_margin=uniform_margin, uniform_t=uniform_t,
             pair_chunk_size=self._pair_chunk_size(),
+            is_hyperbolic=is_hyperbolic, c=c,
         )
 
 
@@ -753,7 +868,9 @@ def compute_kge_loss(positive_score, negative_score, subsampling_weight, model, 
         head = model.entity_embedding[positive_sample[:, 0]]
         relation = model.relation_embedding[positive_sample[:, 1]]
         tail = model.entity_embedding[positive_sample[:, 2]]
-        return get_loss(args).calculate_loss(head, relation, tail, model, mode)
+        return get_loss(args).calculate_loss(
+            head, relation, tail, model, mode, relation_idx=positive_sample[:, 1]
+        )
     loss_fn = get_loss(args)
     if loss_name == 'sans':
         return loss_fn(

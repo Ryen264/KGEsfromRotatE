@@ -45,6 +45,7 @@ from .metrics import (
     ranks_from_score_matrix,
     rotate_ranking_metrics_from_ranks
 )
+from .activation import get_score_activation, IdentityActivation
 from .strategy import get_strategy, resolve_strategy_name
 from .space import EuclideanSpace, ComplexSpace, QuaternionSpace, HyperbolicSpace
 
@@ -144,6 +145,14 @@ class TransE(KGEBase):
             target_n = self.space.normalize(target, **self.space_kwargs)
             return -self.space.distance(query_n, target_n, **self.space_kwargs)
         return self.margin_gamma.item() - self.space.distance(query, target, **self.space_kwargs)
+
+    def score_query_entities(self, query, entity_embedding):
+        p = self.space_kwargs.get('p', 2)
+        if self.score_mode == 'cosine':
+            query_n = self.space.normalize(query, **self.space_kwargs)
+            entity_n = self.space.normalize(entity_embedding, **self.space_kwargs)
+            return -torch.cdist(query_n, entity_n, p=p)
+        return self.margin_gamma.item() - torch.cdist(query, entity_embedding, p=p)
 
 
 # =============================================================================
@@ -922,7 +931,12 @@ class MuRP(KGEBase):
             v_inv = self.space.mobius_add(tail_n, -rvh_n)
             v_inv = self.space.normalize(v_inv, **self.space_kwargs)
             v_e = self.space.logmap0(v_inv)
-            v_W = v_e / Ru.clamp_min(1e-3)
+            Ru_safe = torch.where(
+                Ru.abs() < 1e-3,
+                torch.where(Ru >= 0, torch.full_like(Ru, 1e-3), torch.full_like(Ru, -1e-3)),
+                Ru,
+            )
+            v_W = v_e / Ru_safe
             v_m = self.space.expmap0(v_W)
             return self.space.normalize(v_m, **self.space_kwargs)
         else:
@@ -1032,7 +1046,8 @@ class KGEModel(nn.Module):
 
     def __init__(self, model_name, nentity, nrelation, dim, margin_gamma,
                  double_entity_embedding=False, double_relation_embedding=False,
-                 score_mode='distance', norm_p=None):
+                 score_mode='distance', norm_p=None, use_rel_ratio=False,
+                 score_activation=None, act_train_only=True):
         super(KGEModel, self).__init__()
         self.model_name = model_name
         self.nentity = nentity
@@ -1040,7 +1055,14 @@ class KGEModel(nn.Module):
         self.dim = dim
         self.epsilon = 2.0
         self.norm_p = norm_p
+        self.use_rel_ratio = use_rel_ratio
+        self.score_activation = score_activation if score_activation is not None else IdentityActivation()
+        self.act_train_only = act_train_only
         
+        if self.use_rel_ratio:
+            # Khởi tạo bằng 0 => sau Softmax * nrelation, giá trị c_r ban đầu = 1.0 cho mọi quan hệ
+            self.raw_rel_ratio = nn.Parameter(torch.zeros(nrelation))
+
         # BẢO VỆ MÔ HÌNH PHI EUCLID: Ép buộc MuRP và AttH phải dùng distance,
         # bỏ qua yêu cầu 'cosine' mặc định từ KGAU Strategy.
         if model_name in ['MuRP', 'AttH']:
@@ -1068,12 +1090,22 @@ class KGEModel(nn.Module):
         elif model_name == 'AttH':
             self.relation_dim = self.entity_dim * 4  # rot, ref, trans, context_vec
 
-        self.entity_embedding = nn.Parameter(torch.zeros(nentity, self.entity_dim))
+        init_entity = torch.zeros(nentity, self.entity_dim)
         nn.init.uniform_(
-            tensor=self.entity_embedding,
+            tensor=init_entity,
             a=-self.embedding_range.item(),
             b=self.embedding_range.item()
         )
+        if model_name == 'MuRP':
+            try:
+                import geoopt
+                self.entity_embedding = geoopt.ManifoldParameter(
+                    init_entity, manifold=geoopt.PoincareBall(c=1.0)
+                )
+            except ImportError:
+                self.entity_embedding = nn.Parameter(init_entity)
+        else:
+            self.entity_embedding = nn.Parameter(init_entity)
 
         self.relation_embedding = nn.Parameter(torch.zeros(nrelation, self.relation_dim))
         nn.init.uniform_(
@@ -1167,6 +1199,79 @@ class KGEModel(nn.Module):
             return head, relation, tail, mode, head_bias, tail_bias
         raise ValueError('mode %s not supported' % mode)
 
+    def get_all_rel_ratios(self, min_ratio=0.3, tau=1.0):
+        '''
+        Compute bounded relation weights c_r with sum(c_r) == nrelation
+        and c_r >= min_ratio to prevent relation collapse and float32 underflow.
+        '''
+        probs = F.softmax(self.raw_rel_ratio / tau, dim=0)
+        return min_ratio + self.nrelation * (1.0 - min_ratio) * probs
+
+    def get_rel_ratio(self, relation_idx, min_ratio=0.3, tau=1.0):
+        '''
+        Get the learnable relation ratio c_r for a given relation index.
+        '''
+        c_r_all = self.get_all_rel_ratios(min_ratio=min_ratio, tau=tau)
+        return c_r_all[relation_idx]
+
+    def _scale_score_by_rel_ratio(self, score, relation_idx):
+        c_r = self.get_rel_ratio(relation_idx).unsqueeze(-1)  # [B, 1]
+        if self.score_mode == 'cosine':
+            return score * c_r
+        if hasattr(self.kge_scorer, 'margin_gamma') and self.model_name in ['TransE', 'RotatE', 'TransERR']:
+            # score = margin - dist  =>  margin - c_r * dist (không nhân c_r vào margin)
+            margin = self.kge_scorer.margin_gamma.item()
+            return margin - c_r * (margin - score)
+        return score * c_r
+
+    def has_active_score_activation(self):
+            if getattr(self.score_activation, 'is_identity', True):
+                return False
+            if self.act_train_only and not self.training:
+                return False
+            return True
+
+    def _apply_rel_ratio_and_activation(self, score, relation_idx, head_bias=None, tail_bias=None):
+        use_c_r = self.use_rel_ratio
+        use_act = self.has_active_score_activation()
+        if not use_c_r and not use_act:
+            return score
+
+        c_r = self.get_rel_ratio(relation_idx).unsqueeze(-1) if use_c_r else None  # [B, 1]
+        bias = (head_bias + tail_bias) if (head_bias is not None and tail_bias is not None) else 0.0
+
+        # 1. Trích xuất khoảng cách không âm d >= 0 theo từng score_mode / model
+        if self.score_mode == 'cosine':
+            if self.model_name == 'pRotatE':
+                # pRotatE cosine mode trả về cos(theta) trong [-1, 1] => d = 1 - cos(theta)
+                dist = (1.0 - score).clamp_min(0.0)
+            else:
+                # Các model khác trả về -distance(query_n, target_n) (+ bias với MuRE)
+                dist = (-(score - bias)).clamp_min(0.0)
+        elif self.model_name in ['TransE', 'RotatE', 'TransERR']:
+            margin = self.kge_scorer.margin_gamma.item()
+            dist = (margin - score).clamp_min(0.0)
+        elif self.model_name in ['MuRE', 'MuRP', 'AttH']:
+            dist = (-(score - bias)).clamp_min(0.0)
+        else:
+            raise ValueError(
+                f'score_activation / use_rel_ratio yêu cầu score dạng khoảng cách '
+                f'(score_mode="cosine" hoặc model distance-based), không hỗ trợ {self.model_name} ở chế độ inner-product.'
+            )
+
+        # 2. Áp dụng c_r và activation h(x)
+        if use_c_r:
+            dist = c_r * dist
+        if use_act:
+            dist = self.score_activation(dist)
+
+        # 3. Khôi phục lại quy ước dấu của score
+        if self.score_mode == 'cosine':
+            return (1.0 - dist) if self.model_name == 'pRotatE' else (-dist + bias)
+        if self.model_name in ['TransE', 'RotatE', 'TransERR']:
+            return self.kge_scorer.margin_gamma.item() - dist
+        return -dist + bias
+
     def forward(self, sample, mode='single'):
         '''
         Forward function that calculates the score of a batch of triples.
@@ -1179,10 +1284,15 @@ class KGEModel(nn.Module):
         '''
         head, relation, tail, score_mode, head_bias, tail_bias = self._lookup_triple(sample, mode)
         
-        # Gọi score() kèm Bias nếu model có hỗ trợ
         if head_bias is not None:
-            return self.kge_scorer.score(head, relation, tail, head_bias, tail_bias, score_mode)
-        return self.kge_scorer.score(head, relation, tail, score_mode)
+            score = self.kge_scorer.score(head, relation, tail, head_bias, tail_bias, score_mode)
+        else:
+            score = self.kge_scorer.score(head, relation, tail, score_mode)
+
+        rel_idx = sample[:, 1] if mode == 'single' else sample[0][:, 1]
+        return self._apply_rel_ratio_and_activation(
+            score, rel_idx, head_bias=head_bias, tail_bias=tail_bias
+        )
 
     def score_all_entities(self, positive_sample, mode='tail-batch'):
         '''
@@ -1195,9 +1305,8 @@ class KGEModel(nn.Module):
         '''
         scorer = self.kge_scorer
         
-        # Bắt buộc kiểm tra hỗ trợ phương thức trước để bảo vệ chuỗi pipeline,
-        # tránh crash khi tuple được trả về từ MuRP.query_encoder
-        if not hasattr(scorer, 'score_query_entities'):
+        # Khi bật rel_ratio hoặc score_activation, đi qua chunked forward() để đảm bảo tính nhất quán
+        if self.use_rel_ratio or self.has_active_score_activation() or not hasattr(scorer, 'score_query_entities'):
             return self._score_all_entities_chunked(positive_sample, mode)
 
         head = self.entity_embedding[positive_sample[:, 0]].unsqueeze(1)
