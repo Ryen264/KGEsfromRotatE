@@ -642,17 +642,45 @@ class BaseKGAULoss(KGELoss):
             return c_r * align_term
         return align_term
 
-    def _has_active_score_activation(self, model):
+    def _use_activation_in_loss(self, model):
+        '''
+        Decouples model score_activation (used for logit-based losses & inference)
+        from KGAU geodesic alignment unless args.act_in_loss is explicitly True.
+        '''
+        if not getattr(self.args, 'act_in_loss', False):
+            return False
         return (
             model is not None
             and hasattr(model, 'has_active_score_activation')
             and model.has_active_score_activation()
         )
 
-    def _activate_distance(self, dist, relation_idx, model):
-        if getattr(model, 'use_rel_ratio', False) and relation_idx is not None:
-            dist = model.get_rel_ratio(relation_idx) * dist
-        return model.score_activation(dist)
+    def _compute_alignment_term(self, dist, relation_idx, model, margin=0.0):
+        '''
+        Unified alignment objective for KGAU / KGmAU / KGmAmU:
+        - Default (act_in_loss=False): pure manifold alignment c_r * ReLU(d - m)^alpha
+          so alignment & Gaussian uniformity remain metric-consistent.
+        - Optional (act_in_loss=True): applies h(d) with explicit power & gradient
+          scale compensation (act_align_weight) to prevent slope overshoot.
+        '''
+        self._last_raw_dist = dist.detach().mean().item()
+
+        if self._use_activation_in_loss(model):
+            act_dist = model.score_activation(dist)
+            shifted = F.relu(act_dist - margin) if margin > 0.0 else act_dist
+
+            raw_pow = getattr(self.args, 'act_align_pow', None)
+            act_pow = 1.0 if raw_pow is None else float(raw_pow)
+            align_term = shifted.pow(act_pow) if act_pow != 1.0 else shifted
+            align_term = self._apply_rel_ratio(align_term, relation_idx, model)
+
+            act_weight = float(getattr(self.args, 'act_align_weight', 1.0))
+            return act_weight * align_term
+
+        align_alpha = getattr(self.args, 'align_alpha', 2.0)
+        base_dist = F.relu(dist - margin) if margin > 0.0 else dist
+        align_term = base_dist.pow(align_alpha) if align_alpha != 1.0 else base_dist
+        return self._apply_rel_ratio(align_term, relation_idx, model)
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         raise NotImplementedError
@@ -763,14 +791,8 @@ class BaseKGAULoss(KGELoss):
 class KGAULoss(BaseKGAULoss):
     '''L = alignment_loss + Avg(uniformity_loss)_terms + regularization'''
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
-        align_alpha = getattr(self.args, 'align_alpha', 2.0)
         dist = self._pairwise_distance(query_e, target_e, model)
-        if self._has_active_score_activation(model):
-            act_dist = self._activate_distance(dist, relation_idx, model)
-            align_term = act_dist.pow(2) if getattr(self.args, 'act_pos_square', False) else act_dist
-            return align_term.mean()
-        align_term = dist.pow(align_alpha)
-        return self._apply_rel_ratio(align_term, relation_idx, model).mean()
+        return self._compute_alignment_term(dist, relation_idx, model, margin=0.0).mean()
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         uniform_t = getattr(self.args, 'uniform_t', 4)
@@ -785,13 +807,7 @@ class KGmAULoss(BaseKGAULoss):
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         align_margin = getattr(self.args, 'align_margin', 0.0)
         dist = self._pairwise_distance(query_e, target_e, model)
-        if self._has_active_score_activation(model):
-            act_dist = self._activate_distance(dist, relation_idx, model)
-            shifted = F.relu(act_dist - align_margin)
-            align_term = shifted.pow(2) if getattr(self.args, 'act_pos_square', False) else shifted
-            return align_term.mean()
-        align_term = F.relu(dist - align_margin).pow(2)
-        return self._apply_rel_ratio(align_term, relation_idx, model).mean()
+        return self._compute_alignment_term(dist, relation_idx, model, margin=align_margin).mean()
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         uniform_t = getattr(self.args, 'uniform_t', 4)
@@ -806,13 +822,7 @@ class KGmAmULoss(BaseKGAULoss):
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         align_margin = getattr(self.args, 'align_margin', 0.0)
         dist = self._pairwise_distance(query_e, target_e, model)
-        if self._has_active_score_activation(model):
-            act_dist = self._activate_distance(dist, relation_idx, model)
-            shifted = F.relu(act_dist - align_margin)
-            align_term = shifted.pow(2) if getattr(self.args, 'act_pos_square', False) else shifted
-            return align_term.mean()
-        align_term = F.relu(dist - align_margin).pow(2)
-        return self._apply_rel_ratio(align_term, relation_idx, model).mean()
+        return self._compute_alignment_term(dist, relation_idx, model, margin=align_margin).mean()
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         uniform_t = getattr(self.args, 'uniform_t', 4)

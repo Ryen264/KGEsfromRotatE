@@ -7,8 +7,8 @@
     "margin_gamma": 6.0,
     "space_block_size": 1,
     "space_curvature": 0.0,
-    "space_norm_mode": "global",
-    "space_dist_mode": "geodesic",
+    "space_norm_mode": null,
+    "space_dist_mode": "l1",
     "strategy": "kgau",
     "loss": "kgau",
     "align_alpha": 2.0,
@@ -21,8 +21,7 @@
     "learning_rate": 0.001,
     "batch_size": 512,
     "test_batch_size": 16,
-    "epochs": 5,
-    "log_steps": 50,
+    "epochs": 50,
     "threshold_mode": "relation",
     "seed": 42
 }

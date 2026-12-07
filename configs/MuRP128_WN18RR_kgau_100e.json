@@ -20,8 +20,7 @@
     "learning_rate": 0.01,
     "batch_size": 512,
     "test_batch_size": 16,
-    "epochs": 5,
-    "log_steps": 50,
+    "epochs": 50,
     "threshold_mode": "relation",
     "seed": 42
 }

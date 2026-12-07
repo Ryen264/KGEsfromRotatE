@@ -23,6 +23,7 @@ Includes:
 
 import logging
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -45,7 +46,7 @@ from .metrics import (
 )
 from .activation import IdentityActivation
 from .strategy import get_strategy, resolve_strategy_name
-from .space import MatrixSpace
+from .space import MatrixSpace, build_space
 
 try:
     import triton
@@ -740,6 +741,8 @@ class RotatE(KGEBase):
 class pRotatE(KGEBase):
     '''
     pRotatE: Knowledge Graph Embedding by Relational Rotation (Phase only).
+    Maps phases in R^D onto the torus (S^1)^D in R^{2D} as [cos(theta), sin(theta)]
+    so query_encoder, target_encoder, score(), and KGAU losses share the exact same space.
     '''
 
     def __init__(self, embedding_range, margin_gamma, modulus, score_mode='distance', space=None, norm_p=None, **kwargs):
@@ -753,26 +756,33 @@ class pRotatE(KGEBase):
     def _get_phase(self, x):
         return x / (self.embedding_range.item() / self.pi)
 
+    @staticmethod
+    def _phase_to_torus(phase):
+        return torch.cat([torch.cos(phase), torch.sin(phase)], dim=-1)
+
     def query_encoder(self, head, relation, tail, mode):
         phase_relation = self._get_phase(relation)
         if mode == 'head-batch':
-            return self._get_phase(tail) - phase_relation
-        return self._get_phase(head) + phase_relation
+            phase_q = self._get_phase(tail) - phase_relation
+        else:
+            phase_q = self._get_phase(head) + phase_relation
+        return self._phase_to_torus(phase_q)
 
     def target_encoder(self, head, relation, tail, mode):
-        return self._get_phase(head) if mode == 'head-batch' else self._get_phase(tail)
+        phase_t = self._get_phase(head) if mode == 'head-batch' else self._get_phase(tail)
+        return self._phase_to_torus(phase_t)
 
     def score(self, head, relation, tail, mode):
         query = self.query_encoder(head, relation, tail, mode)
         target = self.target_encoder(head, relation, tail, mode)
 
         if self.score_mode == 'cosine':
-            q_c = torch.cat([torch.cos(query), torch.sin(query)], dim=-1)
-            t_c = torch.cat([torch.cos(target), torch.sin(target)], dim=-1)
-            return self._kgau_manifold_score(q_c, t_c)
+            return self._kgau_manifold_score(query, target)
 
-        score = torch.abs(torch.sin(query - target))
-        return self.margin_gamma.item() - score.sum(dim=-1) * self.modulus
+        re_q, im_q = self._split_complex(query)
+        re_t, im_t = self._split_complex(target)
+        chord = torch.sqrt((re_q - re_t) ** 2 + (im_q - im_t) ** 2 + 1e-12)
+        return self.margin_gamma.item() - chord.sum(dim=-1) * self.modulus
 
 
 # =============================================================================
@@ -916,7 +926,7 @@ class MuRP(KGEBase):
 
 class AttH(KGEBase):
     '''
-    AttH: Hyperbolic Attention Model (Reflection + Rotation) over MatrixSpace.
+    AttH: Hyperbolic Attention Model (2D Givens Reflection + Rotation) over MatrixSpace.
     '''
 
     def __init__(self, score_mode='distance', space=None, norm_p=None, **kwargs):
@@ -925,27 +935,58 @@ class AttH(KGEBase):
         super().__init__(space=space, norm_p=norm_p)
         self.score_mode = score_mode
 
-    def _givens_rotation(self, rot, entity):
-        return rot * entity
+    @staticmethod
+    def _givens_rotation(rot, entity, inverse=False):
+        dim = entity.size(-1)
+        if dim % 2 != 0:
+            raise ValueError(f'AttH requires even embedding dim, got {dim}')
+        half = dim // 2
+        theta = rot[..., :half]
+        cos_t = torch.cos(theta)
+        sin_t = torch.sin(theta)
+        if inverse:
+            sin_t = -sin_t
+        x1, x2 = entity[..., :half], entity[..., half:]
+        return torch.cat([cos_t * x1 - sin_t * x2, sin_t * x1 + cos_t * x2], dim=-1)
 
-    def _givens_reflection(self, ref, entity):
-        return ref * entity
+    @staticmethod
+    def _givens_reflection(ref, entity):
+        dim = entity.size(-1)
+        if dim % 2 != 0:
+            raise ValueError(f'AttH requires even embedding dim, got {dim}')
+        half = dim // 2
+        phi = ref[..., :half]
+        cos_p = torch.cos(phi)
+        sin_p = torch.sin(phi)
+        x1, x2 = entity[..., :half], entity[..., half:]
+        return torch.cat([cos_p * x1 + sin_p * x2, sin_p * x1 - cos_p * x2], dim=-1)
+
+    @staticmethod
+    def _attend_transforms(ref_x, rot_x, context_vec):
+        cands = torch.stack([ref_x, rot_x], dim=-2)
+        scale = 1.0 / np.sqrt(ref_x.size(-1))
+        att_weights = torch.sum(context_vec.unsqueeze(-2) * cands * scale, dim=-1, keepdim=True)
+        att_weights = torch.softmax(att_weights, dim=-2)
+        return torch.sum(att_weights * cands, dim=-2)
 
     def query_encoder(self, head, relation, tail, mode):
         rot, ref, rel, context_vec = torch.chunk(relation, 4, dim=-1)
+        rel_h = self.space.normalize(self.space.expmap0(rel))
 
-        rot_q = self._givens_rotation(rot, head)
+        if mode == 'head-batch':
+            tail_h = self.space.normalize(self.space.expmap0(tail))
+            inv_trans = self.space.normalize(self.space.mobius_add(-rel_h, tail_h))
+            u = self.space.logmap0(inv_trans)
+            rot_u = self._givens_rotation(rot, u, inverse=True)
+            ref_u = self._givens_reflection(ref, u)
+            att_u = self._attend_transforms(ref_u, rot_u, context_vec)
+            return self.space.normalize(self.space.expmap0(att_u))
+
+        rot_q = self._givens_rotation(rot, head, inverse=False)
         ref_q = self._givens_reflection(ref, head)
+        att_q = self._attend_transforms(ref_q, rot_q, context_vec)
 
-        cands = torch.stack([ref_q, rot_q], dim=1)
-
-        scale = 1.0 / np.sqrt(head.size(-1))
-        att_weights = torch.sum(context_vec.unsqueeze(1) * cands * scale, dim=-1, keepdim=True)
-        att_weights = torch.softmax(att_weights, dim=1)
-        att_q = torch.sum(att_weights * cands, dim=1)
-
-        lhs = self.space.expmap0(att_q)
-        rel_h = self.space.expmap0(rel)
+        lhs = self.space.normalize(self.space.expmap0(att_q))
         return self.space.normalize(self.space.mobius_add(lhs, rel_h))
 
     def target_encoder(self, head, relation, tail, mode):
@@ -1125,33 +1166,15 @@ class KGEModel(nn.Module):
         norm_mode: str = None,
         dist_mode: str = None,
     ) -> MatrixSpace:
-        if block_size is None:
-            if model_name in ('ComplEx', 'RotatE'):
-                block_size = 2
-            elif model_name in ('QuatE', 'TransERR'):
-                block_size = 4
-            else:
-                block_size = 1
-
-        if curvature is None:
-            curvature = -1.0 if model_name in ('MuRP', 'AttH') else 0.0
-
-        if norm_mode is None:
-            norm_mode = 'block' if (curvature == 0.0 and block_size in (2, 4)) else 'global'
-
-        if dist_mode is None:
-            if curvature < 0.0:
-                dist_mode = 'squared_geodesic'
-            elif norm_p == 1 or (norm_p is None and block_size in (2, 4)):
-                dist_mode = 'l1'
-            else:
-                dist_mode = 'geodesic'
-
-        return MatrixSpace(
-            block_size=block_size,
-            curvature=curvature,
-            norm_mode=norm_mode,
-            dist_mode=dist_mode,
+        return build_space(
+            SimpleNamespace(
+                model=model_name,
+                norm_p=norm_p,
+                space_block_size=block_size,
+                space_curvature=curvature,
+                space_norm_mode=norm_mode,
+                space_dist_mode=dist_mode,
+            )
         )
 
     def query_encoder(self, head, relation, tail=None, mode='tail-batch'):

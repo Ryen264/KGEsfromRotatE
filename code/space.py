@@ -357,16 +357,17 @@ class MatrixSpace(nn.Module):
 def build_space(args) -> MatrixSpace:
     """
     Construct a MatrixSpace from CLI / JSON config args, supporting both
-    explicit matrix-space hyperparameters and legacy model-name defaults.
+    explicit matrix-space hyperparameters and model-name defaults.
     """
     model_name = getattr(args, "model", "")
+    norm_p = getattr(args, "norm_p", None)
     block_size = getattr(args, "space_block_size", None)
     curvature = getattr(args, "space_curvature", None)
     norm_mode = getattr(args, "space_norm_mode", None)
     dist_mode = getattr(args, "space_dist_mode", None)
 
     if block_size is None:
-        if model_name in ("ComplEx", "RotatE", "pRotatE"):
+        if model_name in ("ComplEx", "RotatE"):
             block_size = 2
         elif model_name in ("QuatE", "TransERR"):
             block_size = 4
@@ -381,12 +382,12 @@ def build_space(args) -> MatrixSpace:
             curvature = 0.0
 
     if norm_mode is None:
-        norm_mode = "block" if block_size in (2, 4) else "global"
+        norm_mode = "block" if (curvature == 0.0 and block_size in (2, 4)) else "global"
 
     if dist_mode is None:
-        if model_name in ("MuRP", "AttH"):
+        if curvature < 0.0:
             dist_mode = "squared_geodesic"
-        elif block_size in (2, 4):
+        elif norm_p == 1 or (norm_p is None and block_size in (2, 4)):
             dist_mode = "l1"
         else:
             dist_mode = "geodesic"
@@ -397,106 +398,3 @@ def build_space(args) -> MatrixSpace:
         norm_mode=norm_mode,
         dist_mode=dist_mode,
     )
-
-
-# =============================================================================
-# Backward-Compatible Adapters (will be retired once model.py is migrated)
-# =============================================================================
-
-class BaseSpace:
-    _space = MatrixSpace(block_size=1, curvature=0.0)
-
-    @classmethod
-    def normalize(cls, x, **kwargs):
-        return cls._space.normalize(x, **kwargs)
-
-    @classmethod
-    def distance(cls, q, y, **kwargs):
-        return cls._space.distance(q, y, **kwargs)
-
-    @classmethod
-    def inner_product(cls, q, y):
-        return cls._space.inner_product(q, y)
-
-    @classmethod
-    def cosine_similarity(cls, q, y):
-        return cls._space.cosine_similarity(q, y)
-
-
-class EuclideanSpace(BaseSpace):
-    _space = MatrixSpace(block_size=1, curvature=0.0, norm_mode="global", dist_mode="geodesic")
-
-    @staticmethod
-    def normalize(x, p=2, **kwargs):
-        return F.normalize(x, p=p, dim=-1)
-
-    @staticmethod
-    def distance(q, y, p=2, **kwargs):
-        return torch.norm(q - y, p=p, dim=-1)
-
-
-class ComplexSpace(BaseSpace):
-    _space = MatrixSpace(block_size=2, curvature=0.0, norm_mode="block", dist_mode="l1")
-
-    @staticmethod
-    def multiply(x, y):
-        return ComplexSpace._space.multiply(x, y, conjugate_b=False)
-
-    @staticmethod
-    def conj_multiply(x, y):
-        return ComplexSpace._space.multiply(x, y, conjugate_b=True)
-
-
-class QuaternionSpace(BaseSpace):
-    _space = MatrixSpace(block_size=4, curvature=0.0, norm_mode="block", dist_mode="l1")
-
-    @staticmethod
-    def multiply(a, b):
-        return QuaternionSpace._space.multiply(a, b, conjugate_b=False)
-
-    @staticmethod
-    def hamilton_product(a, b):
-        return QuaternionSpace._space.multiply(a, b, conjugate_b=False)
-
-
-class HyperbolicSpace(BaseSpace):
-    _space = MatrixSpace(block_size=1, curvature=-1.0, norm_mode="global", dist_mode="squared_geodesic")
-
-    @staticmethod
-    def _with_c(c):
-        c_val = float(c.item()) if isinstance(c, torch.Tensor) else float(c)
-        if abs(c_val - 1.0) < 1e-8:
-            return HyperbolicSpace._space
-        return MatrixSpace(block_size=1, curvature=-abs(c_val), norm_mode="global", dist_mode="squared_geodesic")
-
-    @staticmethod
-    def normalize(x, maxnorm=1.0 - 1e-5, **kwargs):
-        return HyperbolicSpace._space.normalize(x, maxnorm=maxnorm, **kwargs)
-
-    @staticmethod
-    def geodesic_distance(q, y, c=1.0, **kwargs):
-        return HyperbolicSpace._with_c(c).geodesic_distance(q, y)
-
-    @staticmethod
-    def distance(q, y, c=1.0, **kwargs):
-        return HyperbolicSpace._with_c(c).distance(q, y)
-
-    @staticmethod
-    def pairwise_sqdist(xi, xj, c=1.0):
-        return HyperbolicSpace._with_c(c).pairwise_sqdist(xi, xj)
-
-    @staticmethod
-    def artanh(x):
-        return MatrixSpace.artanh(x)
-
-    @staticmethod
-    def mobius_add(u, v, c=1.0):
-        return HyperbolicSpace._with_c(c).mobius_add(u, v)
-
-    @staticmethod
-    def expmap0(v, c=1.0):
-        return HyperbolicSpace._with_c(c).expmap0(v)
-
-    @staticmethod
-    def logmap0(y, c=1.0):
-        return HyperbolicSpace._with_c(c).logmap0(y)
