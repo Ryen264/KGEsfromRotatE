@@ -24,7 +24,6 @@
     "uniform_pair_chunk_size": 256,
     "use_rel_ratio": false,
     "score_activation": "none",
-    "act_in_loss": false,
     "act_train_only": true,
     "learnable_kgau_gammas": true,
     "gamma_linear_schedule": true,

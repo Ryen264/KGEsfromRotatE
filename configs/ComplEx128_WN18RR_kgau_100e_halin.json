@@ -26,9 +26,6 @@
     "score_activation": "halin",
     "act_beta": 3.0,
     "act_gamma": 10.0,
-    "act_in_loss": true,
     "act_train_only": true,
-    "act_align_pow": 1.0,
-    "act_align_weight": 0.35,
     "threshold_mode": "relation"
 }

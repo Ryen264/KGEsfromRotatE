@@ -17,7 +17,6 @@ try:
     from code.loss import (
         UniGammaController,
         build_training_optimizer,
-        is_kgau_family_loss,
         is_learnable_kgau_gammas,
         set_optimizer_learning_rates,
         update_kgau_gamma_schedule,
@@ -30,7 +29,6 @@ except ImportError:
     from loss import (
         UniGammaController,
         build_training_optimizer,
-        is_kgau_family_loss,
         is_learnable_kgau_gammas,
         set_optimizer_learning_rates,
         update_kgau_gamma_schedule,
@@ -135,14 +133,7 @@ def parse_args(args=None):
     parser.add_argument('--act_scale', type=float, default=2.1)
     parser.add_argument('--act_train_only', action='store_true', default=True)
     parser.add_argument('--no_act_train_only', action='store_false', dest='act_train_only')
-    parser.add_argument('--act_in_loss', action='store_true', default=False,
-                        help='Apply score_activation inside KGAU alignment loss (default: False)')
-    parser.add_argument('--no_act_in_loss', action='store_false', dest='act_in_loss')
-    parser.add_argument('--act_align_pow', type=float, default=1.0,
-                        help='Exponent on activated distance in KGAU alignment')
-    parser.add_argument('--act_align_weight', type=float, default=1.0,
-                        help='Scale weight compensating activation slope in KGAU alignment loss')
-
+    
     parser.add_argument('--test_batch_size', default=4, type=int)
     parser.add_argument('--uni_weight', action='store_true')
 
@@ -239,9 +230,6 @@ def override_config(args):
     args.act_margin = argparse_dict.get('act_margin', 0.0)
     args.act_scale = argparse_dict.get('act_scale', 2.1)
     args.act_train_only = argparse_dict.get('act_train_only', True)
-    args.act_in_loss = argparse_dict.get('act_in_loss', False)
-    args.act_align_pow = argparse_dict.get('act_align_pow', 1.0)
-    args.act_align_weight = argparse_dict.get('act_align_weight', 1.0)
 
 
 def save_model(model, optimizer, save_variable_list, args, checkpoint_name='checkpoint'):
@@ -365,20 +353,8 @@ def main(args):
     if not getattr(score_activation, 'is_identity', True):
         print(
             f"ScoreActivation: {args.score_activation} | "
-            f"act_in_loss={getattr(args, 'act_in_loss', False)} | "
             f"act_train_only={getattr(args, 'act_train_only', True)}"
         )
-        if (
-            is_kgau_family_loss(args)
-            and not getattr(args, 'act_in_loss', False)
-            and getattr(args, 'act_train_only', True)
-        ):
-            logging.warning(
-                'score_activation=%s is set with KGAU loss, but act_in_loss=False and act_train_only=True; '
-                'activation will not affect training loss or inference scores. '
-                'Set "act_train_only": false for inference-only score shaping, or "act_in_loss": true to use in alignment loss.',
-                args.score_activation,
-            )
 
     print('Model:', args.model)
     print(f'MatrixSpace: k={space.k}, kappa={space.kappa_float}, norm={space.norm_mode}, dist={space.dist_mode}')

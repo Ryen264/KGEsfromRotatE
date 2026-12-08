@@ -6,7 +6,7 @@
     "learning_rate": 0.001,
     "batch_size": 512,
     "test_batch_size": 16,
-    "epochs": 100,
+    "epochs": 200,
     "seed": 42,
     "double_entity_embedding": true,
     "double_relation_embedding": true,
@@ -25,7 +25,6 @@
     "use_rel_ratio": false,
     "score_activation": "arctanh",
     "act_scale": 2.1,
-    "act_in_loss": false,
     "act_train_only": false,
     "threshold_mode": "relation"
 }
