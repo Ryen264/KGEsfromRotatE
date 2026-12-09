@@ -35,9 +35,7 @@ from tqdm import tqdm
 from .dataloader import TestDataset
 from .loss import (
     compute_kge_loss,
-    UniGammaController,
     is_kgau_family_loss,
-    is_learnable_kgau_gammas,
 )
 from .metrics import (
     triple_classification_metrics,
@@ -1037,9 +1035,7 @@ class KGEModel(nn.Module):
         double_relation_embedding=False,
         score_mode='distance',
         norm_p=None,
-        use_rel_ratio=False,
         score_activation=None,
-        act_train_only=True,
         space: MatrixSpace = None,
         space_block_size: int = None,
         space_curvature: float = None,
@@ -1054,13 +1050,8 @@ class KGEModel(nn.Module):
         self.epsilon = 2.0
         self.norm_p = norm_p
         self.score_mode = score_mode
-        self.use_rel_ratio = use_rel_ratio
         self.score_activation = score_activation if score_activation is not None else IdentityActivation()
-        self.act_train_only = act_train_only
         self.tangent_entities = (model_name == 'AttH')
-
-        if self.use_rel_ratio:
-            self.raw_rel_ratio = nn.Parameter(torch.zeros(nrelation))
 
         # Build or attach unified MatrixSpace
         if space is not None:
@@ -1227,33 +1218,16 @@ class KGEModel(nn.Module):
             return head, relation, tail, mode, head_bias, tail_bias
         raise ValueError('mode %s not supported' % mode)
 
-    def get_all_rel_ratios(self, min_ratio=0.3, tau=1.0):
-        '''
-        Compute bounded relation weights c_r with sum(c_r) == nrelation
-        and c_r >= min_ratio to prevent relation collapse and float32 underflow.
-        '''
-        probs = F.softmax(self.raw_rel_ratio / tau, dim=0)
-        return min_ratio + self.nrelation * (1.0 - min_ratio) * probs
-
-    def get_rel_ratio(self, relation_idx, min_ratio=0.3, tau=1.0):
-        '''Get the learnable relation ratio c_r for a given relation index.'''
-        c_r_all = self.get_all_rel_ratios(min_ratio=min_ratio, tau=tau)
-        return c_r_all[relation_idx]
-
     def has_active_score_activation(self):
-        if getattr(self.score_activation, 'is_identity', True):
+        if self.score_activation is None or getattr(self.score_activation, 'is_identity', True):
             return False
-        if self.act_train_only and not self.training:
-            return False
-        return True
+        return self.training
 
-    def _apply_rel_ratio_and_activation(self, score, relation_idx, head_bias=None, tail_bias=None):
-        use_c_r = self.use_rel_ratio
-        use_act = self.has_active_score_activation()
-        if not use_c_r and not use_act:
+
+    def _apply_score_activation(self, score, head_bias=None, tail_bias=None):
+        if not self.has_active_score_activation():
             return score
 
-        c_r = self.get_rel_ratio(relation_idx).unsqueeze(-1) if use_c_r else None  # [B, 1]
         bias = (head_bias + tail_bias) if (head_bias is not None and tail_bias is not None) else 0.0
 
         # 1. Extract non-negative distance d >= 0 consistently across all MatrixSpace scorers
@@ -1267,15 +1241,12 @@ class KGEModel(nn.Module):
             dist = (-(score - bias)).clamp_min(0.0)
         else:
             raise ValueError(
-                f'score_activation / use_rel_ratio requires distance-based scores '
+                f'score_activation requires distance-based scores '
                 f'(score_mode="cosine" or distance models), unsupported for {self.model_name} in inner-product mode.'
             )
 
-        # 2. Apply relation ratio c_r and non-linear score activation h(x)
-        if use_c_r:
-            dist = c_r * dist
-        if use_act:
-            dist = self.score_activation(dist)
+        # 2. Apply non-linear score activation h(x)
+        dist = self.score_activation(dist)
 
         # 3. Restore original score sign convention
         if self.score_mode == 'cosine':
@@ -1295,9 +1266,8 @@ class KGEModel(nn.Module):
         else:
             score = self.kge_scorer.score(head, relation, tail, score_mode)
 
-        rel_idx = sample[:, 1] if mode == 'single' else sample[0][:, 1]
-        return self._apply_rel_ratio_and_activation(
-            score, rel_idx, head_bias=head_bias, tail_bias=tail_bias
+        return self._apply_score_activation(
+            score, head_bias=head_bias, tail_bias=tail_bias
         )
 
     def score_all_entities(self, positive_sample, mode='tail-batch'):
@@ -1307,8 +1277,7 @@ class KGEModel(nn.Module):
         scorer = self.kge_scorer
 
         if (
-            self.use_rel_ratio
-            or self.has_active_score_activation()
+            self.has_active_score_activation()
             or hasattr(self, 'head_bias')
             or self.tangent_entities
             or self.model_name == 'pRotatE'
@@ -1368,9 +1337,6 @@ class KGEModel(nn.Module):
 
         loss.backward()
         optimizer.step()
-
-        if is_learnable_kgau_gammas(args):
-            UniGammaController(args).clamp_log_gammas(model)
 
         return log
 

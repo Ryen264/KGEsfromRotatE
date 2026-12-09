@@ -15,9 +15,7 @@ try:
     from code.space import build_space
     from code.model import KGEModel, resolve_score_mode
     from code.loss import (
-        UniGammaController,
         build_training_optimizer,
-        is_learnable_kgau_gammas,
         set_optimizer_learning_rates,
         update_kgau_gamma_schedule,
     )
@@ -27,9 +25,7 @@ except ImportError:
     from space import build_space
     from model import KGEModel, resolve_score_mode
     from loss import (
-        UniGammaController,
         build_training_optimizer,
-        is_learnable_kgau_gammas,
         set_optimizer_learning_rates,
         update_kgau_gamma_schedule,
     )
@@ -117,10 +113,6 @@ def parse_args(args=None):
     parser.add_argument('-rp', '--regularization_p', default=3, type=int)
     parser.add_argument('--norm_p', default=None, type=float,
                         help='Norm p for Lp distance/normalization override (default: None)')
-    parser.add_argument('--use_rel_ratio', action='store_true',
-                        help='Use learnable relation-specific scalar c_r')
-    parser.add_argument('--rel_ratio_lr', type=float, default=None)
-    parser.add_argument('--rel_ratio_reg_coeff', type=float, default=0.1)
 
     # Score activation parameters
     parser.add_argument('--score_activation', type=str, default='none',
@@ -131,8 +123,6 @@ def parse_args(args=None):
     parser.add_argument('--act_temp', type=float, default=0.5)
     parser.add_argument('--act_margin', type=float, default=0.0)
     parser.add_argument('--act_scale', type=float, default=2.1)
-    parser.add_argument('--act_train_only', action='store_true', default=True)
-    parser.add_argument('--no_act_train_only', action='store_false', dest='act_train_only')
     
     parser.add_argument('--test_batch_size', default=4, type=int)
     parser.add_argument('--uni_weight', action='store_true')
@@ -160,8 +150,6 @@ def parse_args(args=None):
     parser.add_argument('--uniform-gamma-y', dest='uniform_gamma_y', default=1.0, type=float)
     parser.add_argument('--uniform-gamma-e', dest='uniform_gamma_e', default=0.0, type=float)
 
-    parser.add_argument('--learnable_kgau_gammas', action='store_true')
-    parser.add_argument('--log_kgau_gamma_lr', default=None, type=float)
     parser.add_argument('--gamma_linear_schedule', action='store_true')
     parser.add_argument('--gamma_schedule_end', default=0.1, type=float)
     parser.add_argument('--gamma_schedule_start_epoch', default=0, type=int)
@@ -221,7 +209,6 @@ def override_config(args):
     args.space_dist_mode = argparse_dict.get('space_dist_mode', None)
     args.curvature = argparse_dict.get('curvature', 1.0)
 
-    args.use_rel_ratio = argparse_dict.get('use_rel_ratio', False)
     args.score_activation = argparse_dict.get('score_activation', 'none')
     args.act_beta = argparse_dict.get('act_beta', 3.0)
     args.act_gamma = argparse_dict.get('act_gamma', 10.0)
@@ -229,7 +216,6 @@ def override_config(args):
     args.act_temp = argparse_dict.get('act_temp', 0.5)
     args.act_margin = argparse_dict.get('act_margin', 0.0)
     args.act_scale = argparse_dict.get('act_scale', 2.1)
-    args.act_train_only = argparse_dict.get('act_train_only', True)
 
 
 def save_model(model, optimizer, save_variable_list, args, checkpoint_name='checkpoint'):
@@ -351,10 +337,7 @@ def main(args):
     score_activation = get_score_activation(args)
 
     if not getattr(score_activation, 'is_identity', True):
-        print(
-            f"ScoreActivation: {args.score_activation} | "
-            f"act_train_only={getattr(args, 'act_train_only', True)}"
-        )
+        print(f"ScoreActivation: {args.score_activation} (train-only)")
 
     print('Model:', args.model)
     print(f'MatrixSpace: k={space.k}, kappa={space.kappa_float}, norm={space.norm_mode}, dist={space.dist_mode}')
@@ -379,9 +362,7 @@ def main(args):
         double_relation_embedding=args.double_relation_embedding,
         score_mode=resolve_score_mode(args),
         norm_p=getattr(args, 'norm_p', None),
-        use_rel_ratio=getattr(args, 'use_rel_ratio', False),
         score_activation=score_activation,
-        act_train_only=getattr(args, 'act_train_only', True),
         space=space,
     )
 
@@ -429,9 +410,6 @@ def main(args):
     else:
         print('Randomly Initializing %s Model...' % args.model)
 
-    if is_learnable_kgau_gammas(args):
-        UniGammaController(args).ensure_model_params(kge_model)
-
     step = init_step
     best_valid_metric = float('-inf')
     best_valid_epoch = None
@@ -474,8 +452,8 @@ def main(args):
 
         for epoch in epoch_bar:
             epoch_start_time = time.time()
-            if is_learnable_kgau_gammas(args):
-                args.current_epoch = epoch
+            args.current_epoch = epoch
+            if getattr(args, 'gamma_linear_schedule', False):
                 update_kgau_gamma_schedule(args)
 
             step_bar = tqdm(
@@ -496,21 +474,10 @@ def main(args):
                 if step >= warm_up_steps_internal:
                     current_learning_rate = current_learning_rate / 10
                     tqdm.write(f'Change learning_rate to {current_learning_rate} at epoch {epoch}')
-                    if len(optimizer.param_groups) > 1:
-                        lr_scale = current_learning_rate / args.learning_rate
-                        custom_rel_lr = getattr(args, 'rel_ratio_lr', None)
-                        scaled_rel_lr = (custom_rel_lr * lr_scale) if custom_rel_lr is not None else (0.05 * current_learning_rate)
-                        set_optimizer_learning_rates(
-                            optimizer,
-                            current_learning_rate,
-                            gamma_lr=getattr(args, 'log_kgau_gamma_lr', None) or current_learning_rate,
-                            rel_ratio_lr=scaled_rel_lr,
-                        )
-                    else:
-                        for group in optimizer.param_groups:
-                            group['lr'] = current_learning_rate
+                    set_optimizer_learning_rates(optimizer, current_learning_rate)
                     warm_up_steps_internal = warm_up_steps_internal * 3
                     warm_up_epochs_val = warm_up_epochs_val * 3
+
 
             # --- Ghi Log Train theo Epoch ---
             if training_logs and (epoch % args.log_epochs == 0 or epoch == args.epochs):

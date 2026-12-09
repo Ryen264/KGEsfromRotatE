@@ -22,9 +22,6 @@
     "uniform_gamma_y": 0.0,
     "uniform_gamma_e": 1.0,
     "uniform_pair_chunk_size": 256,
-    "use_rel_ratio": true,
-    "rel_ratio_reg_coeff": 0.1,
     "score_activation": "none",
-    "act_train_only": true,
     "threshold_mode": "relation"
 }

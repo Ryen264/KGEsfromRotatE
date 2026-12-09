@@ -351,11 +351,6 @@ KGAU_FAMILY_LOSSES = ('kgau', 'kgmau', 'kgmamu')
 def is_kgau_family_loss(args):
     return getattr(args, 'loss', '') in KGAU_FAMILY_LOSSES
 
-
-def is_learnable_kgau_gammas(args):
-    return is_kgau_family_loss(args) and getattr(args, 'learnable_kgau_gammas', False)
-
-
 def resolve_uniform_pair_chunk_size(n, dim, explicit=256):
     '''
     Pair-block width C for chunked uniformity (exact i<j reduction).
@@ -463,74 +458,23 @@ def get_kgau_uniform_embeddings(head, relation, tail, query_e, target_e, term_ke
     raise ValueError('Unknown KGAU uniform term key: {}'.format(term_key))
 
 
-class UniGammaController(object):
-    def __init__(self, args):
-        self.args = args
-
-    def active_terms(self):
-        active = []
-        for term_key, gamma_key in KGAU_UNIFORM_TERMS:
-            if getattr(self.args, gamma_key, 0.0) > 0:
-                active.append(term_key)
-        return active
-
-    def gamma_init(self, term_key):
-        gamma_key = KGAU_GAMMA_KEY_BY_TERM[term_key]
-        return getattr(self.args, gamma_key, 0.0)
-
-    def schedule_mult(self, epoch):
-        if not getattr(self.args, 'gamma_linear_schedule', False):
-            return 1.0
-        start_epoch = getattr(self.args, 'gamma_schedule_start_epoch', 0)
-        span = getattr(self.args, 'gamma_schedule_epochs', 0) or getattr(self.args, 'epochs', 1)
-        if span <= 0:
-            return 1.0
-        progress = float(epoch - start_epoch) / float(span)
-        progress = max(0.0, min(1.0, progress))
-        end_mult = getattr(self.args, 'gamma_schedule_end', 0.1)
-        return 1.0 + progress * (end_mult - 1.0)
-
-    def effective_gamma(self, model, term_key, epoch):
-        if not hasattr(model, 'kgau_log_gamma_adj'):
-            self.ensure_model_params(model)
-        gamma_init = self.gamma_init(term_key)
-        schedule = self.schedule_mult(epoch)
-        log_adj = torch.clamp(model.kgau_log_gamma_adj[term_key], max=0.0)
-        return gamma_init * schedule * torch.exp(log_adj)
-
-    def ensure_model_params(self, model):
-        if hasattr(model, 'kgau_log_gamma_adj'):
-            return
-        active = self.active_terms()
-        if not active:
-            return
-        device = model.entity_embedding.device
-        model.kgau_log_gamma_adj = nn.ParameterDict({
-            term_key: nn.Parameter(torch.zeros((), device=device))
-            for term_key in active
-        })
-
-    def clamp_log_gammas(self, model):
-        for param in model.kgau_log_gamma_adj.parameters():
-            param.data.clamp_(max=0.0)
-
-    def log_effective_gammas(self, model, epoch):
-        log = {}
-        for term_key in self.active_terms():
-            eff = self.effective_gamma(model, term_key, epoch)
-            if isinstance(eff, torch.Tensor):
-                log['uniform_gamma_eff_{}'.format(term_key)] = eff.item()
-            else:
-                log['uniform_gamma_eff_{}'.format(term_key)] = float(eff)
-        return log
+def get_kgau_gamma_schedule_mult(args, epoch=None):
+    if not getattr(args, 'gamma_linear_schedule', False):
+        return 1.0
+    if epoch is None:
+        epoch = getattr(args, 'current_epoch', 0)
+    start_epoch = getattr(args, 'gamma_schedule_start_epoch', 0)
+    span = getattr(args, 'gamma_schedule_epochs', 0) or getattr(args, 'epochs', 1)
+    if span <= 0:
+        return 1.0
+    progress = float(epoch - start_epoch) / float(span)
+    progress = max(0.0, min(1.0, progress))
+    end_mult = getattr(args, 'gamma_schedule_end', 0.1)
+    return 1.0 + progress * (end_mult - 1.0)
 
 
 def update_kgau_gamma_schedule(args):
-    if not is_learnable_kgau_gammas(args):
-        return 1.0
-    controller = UniGammaController(args)
-    epoch = getattr(args, 'current_epoch', 0)
-    args.au_schedule_mult = controller.schedule_mult(epoch)
+    args.au_schedule_mult = get_kgau_gamma_schedule_mult(args)
     return args.au_schedule_mult
 
 
@@ -562,46 +506,12 @@ def build_training_optimizer(model, args):
             return torch.optim.Adam # Fallback mặc định
 
     OptClass = get_optimizer_class(opt_name)
+    embedding_params = [p for p in model.parameters() if p.requires_grad]
+    return OptClass([{'params': embedding_params, 'lr': lr, 'name': 'embeddings'}])
 
-    if is_learnable_kgau_gammas(args):
-        # ĐẢM BẢO khởi tạo các learnable parameters TRƯỚC khi optimizer thu thập params
-        UniGammaController(args).ensure_model_params(model)
-
-    gamma_lr = getattr(args, 'log_kgau_gamma_lr', None) or lr
-    rel_ratio_lr = getattr(args, 'rel_ratio_lr', None) or (0.05 * lr)
-
-    embedding_params = []
-    gamma_params = []
-    rel_ratio_params = []
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if name.startswith('kgau_log_gamma_adj.'):
-            gamma_params.append(param)
-        elif name == 'raw_rel_ratio':
-            rel_ratio_params.append(param)
-        else:
-            embedding_params.append(param)
-
-    param_groups = [{'params': embedding_params, 'lr': lr, 'name': 'embeddings'}]
-    if gamma_params:
-        param_groups.append({'params': gamma_params, 'lr': gamma_lr, 'name': 'gamma'})
-    if rel_ratio_params:
-        param_groups.append({'params': rel_ratio_params, 'lr': rel_ratio_lr, 'name': 'rel_ratio'})
-
-    return OptClass(param_groups)
-
-
-def set_optimizer_learning_rates(optimizer, lr, gamma_lr=None, rel_ratio_lr=None):
+def set_optimizer_learning_rates(optimizer, lr):
     for group in optimizer.param_groups:
-        g_name = group.get('name', 'embeddings')
-        if g_name == 'gamma':
-            group['lr'] = gamma_lr if gamma_lr is not None else lr
-        elif g_name == 'rel_ratio':
-            group['lr'] = rel_ratio_lr if rel_ratio_lr is not None else (0.05 * lr)
-        else:
-            group['lr'] = lr
+        group['lr'] = lr
 
 
 class BaseKGAULoss(KGELoss):
@@ -636,12 +546,6 @@ class BaseKGAULoss(KGELoss):
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         raise NotImplementedError
 
-    def _apply_rel_ratio(self, align_term, relation_idx, model):
-        if getattr(model, 'use_rel_ratio', False) and relation_idx is not None:
-            c_r = model.get_rel_ratio(relation_idx)  # [B]
-            return c_r * align_term
-        return align_term
-
     def _compute_alignment_term(self, dist, relation_idx, model, margin=0.0):
         '''
         Unified alignment objective for KGAU / KGmAU / KGmAmU:
@@ -651,7 +555,7 @@ class BaseKGAULoss(KGELoss):
         align_alpha = getattr(self.args, 'align_alpha', 2.0)
         base_dist = F.relu(dist - margin) if margin > 0.0 else dist
         align_term = base_dist.pow(align_alpha) if align_alpha != 1.0 else base_dist
-        return self._apply_rel_ratio(align_term, relation_idx, model)
+        return align_term
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         raise NotImplementedError
@@ -664,8 +568,8 @@ class BaseKGAULoss(KGELoss):
         uniform_count = 0
         uniform_log = {}
         epoch = getattr(self.args, 'current_epoch', 0)
-        learnable = is_learnable_kgau_gammas(self.args)
-        controller = UniGammaController(self.args) if learnable else None
+        use_schedule = getattr(self.args, 'gamma_linear_schedule', False)
+        schedule_mult = get_kgau_gamma_schedule_mult(self.args, epoch) if use_schedule else 1.0
         space = self._get_space(model)
 
         for term_key, gamma_key in KGAU_UNIFORM_TERMS:
@@ -682,25 +586,15 @@ class BaseKGAULoss(KGELoss):
             ):
                 embeddings = space.expmap0(embeddings)
 
-            # Dynamic dispatch to the specific uniformity calculation of the subclass
-            uniform_val = self.compute_uniformity(embeddings, space=space)            
-            if learnable:
-                gamma_weight = controller.effective_gamma(model, term_key, epoch)
-            else:
-                gamma_weight = gamma_init
-                
+            uniform_val = self.compute_uniformity(embeddings, space=space)
+            gamma_weight = gamma_init * schedule_mult
+
             uniform_loss_sum = uniform_loss_sum + gamma_weight * uniform_val
             uniform_count += 1
-            
-            # Standardize logging keys across all KGAU variants for easier metric tracking
+
             uniform_log['uniform_{}'.format(term_key)] = uniform_val.item()
-            if learnable:
-                eff_item = (
-                    gamma_weight.item()
-                    if isinstance(gamma_weight, torch.Tensor)
-                    else float(gamma_weight)
-                )
-                uniform_log['uniform_gamma_eff_{}'.format(term_key)] = eff_item
+            if use_schedule:
+                uniform_log['uniform_gamma_eff_{}'.format(term_key)] = float(gamma_weight)
 
         return uniform_loss_sum, uniform_count, uniform_log
 
@@ -730,22 +624,9 @@ class BaseKGAULoss(KGELoss):
         if regularization_term is not None:
             loss = loss + regularization_term
 
-        rel_ratio_log = {}
-        if getattr(model, 'use_rel_ratio', False):
-            c_r_all = model.get_all_rel_ratios()
-            rel_ratio_reg_coeff = getattr(self.args, 'rel_ratio_reg_coeff', 0.1)
-            if rel_ratio_reg_coeff > 0:
-                rel_ratio_reg = rel_ratio_reg_coeff * (c_r_all - 1.0).pow(2).mean()
-                loss = loss + rel_ratio_reg
-                rel_ratio_log['rel_ratio_reg'] = rel_ratio_reg.item()
-            with torch.no_grad():
-                rel_ratio_log['c_r_min'] = c_r_all.min().item()
-                rel_ratio_log['c_r_max'] = c_r_all.max().item()
-
         log = {
             **regularization_log,
             **uniform_log,
-            **rel_ratio_log,
             'align_loss': align_loss.item(),
             'uniform_loss': uniform_loss_val,
             'loss': loss.item(),

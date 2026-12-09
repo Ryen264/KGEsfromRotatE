@@ -19,9 +19,7 @@ from code.loss import (
     KGmAULoss,
     KGmAmULoss,
     compute_kge_loss,
-    UniGammaController,
     build_training_optimizer,
-    is_learnable_kgau_gammas,
     update_kgau_gamma_schedule,
 )
 from code.metrics import triple_classification_metrics
@@ -426,9 +424,6 @@ def build_model_and_iterator(args, train_triples):
     if args.cuda:
         model = model.cuda()
 
-    if is_learnable_kgau_gammas(args):
-        UniGammaController(args).ensure_model_params(model)
-
     strategy = get_strategy(args)
     train_iterator = strategy.build_train_iterator(
         train_triples, args.nentity, args.nrelation
@@ -509,9 +504,6 @@ def train_step_with_metrics(model, optimizer, train_iterator, args, uniform_sets
     loss.backward()
     optimizer.step()
 
-    if is_learnable_kgau_gammas(args):
-        UniGammaController(args).clamp_log_gammas(model)
-
     align_loss, uniform_components, uniform_loss = compute_au_metrics(
         model, positive_sample, mode, args, uniform_sets,
     )
@@ -552,8 +544,8 @@ def train_and_collect_history(args, num_epochs, valid_metric='MRR', uniform_sets
         dynamic_ncols=True,
     )
     for epoch in epoch_bar:
-        if is_learnable_kgau_gammas(args):
-            args.current_epoch = epoch
+        args.current_epoch = epoch
+        if getattr(args, 'gamma_linear_schedule', False):
             update_kgau_gamma_schedule(args)
 
         batch_logs = []
