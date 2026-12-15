@@ -1036,11 +1036,12 @@ class KGEModel(nn.Module):
         score_mode='distance',
         norm_p=None,
         score_activation=None,
+        act_train_only: bool = True,
         space: MatrixSpace = None,
         space_block_size: int = None,
         space_curvature: float = None,
         space_norm_mode: str = None,
-        space_dist_mode: str = None,
+        space_dist_mode: str = None
     ):
         super(KGEModel, self).__init__()
         self.model_name = model_name
@@ -1051,6 +1052,7 @@ class KGEModel(nn.Module):
         self.norm_p = norm_p
         self.score_mode = score_mode
         self.score_activation = score_activation if score_activation is not None else IdentityActivation()
+        self.act_train_only = bool(act_train_only)
         self.tangent_entities = (model_name == 'AttH')
 
         # Build or attach unified MatrixSpace
@@ -1218,57 +1220,134 @@ class KGEModel(nn.Module):
             return head, relation, tail, mode, head_bias, tail_bias
         raise ValueError('mode %s not supported' % mode)
 
-    def has_active_score_activation(self):
-        if self.score_activation is None or getattr(self.score_activation, 'is_identity', True):
+    def has_active_score_activation(self, force_act: bool = None) -> bool:
+        if self.score_activation is None or getattr(self.score_activation, 'is_identity', False):
             return False
-        return self.training
+        if force_act is not None:
+            return bool(force_act)
+        return (not self.act_train_only) or self.training
 
+    def _apply_score_activation(
+        self, raw_dist: torch.Tensor, force_act: bool = None
+    ) -> torch.Tensor:
+        if not self.has_active_score_activation(force_act=force_act):
+            return raw_dist
+        return self.score_activation(raw_dist)
 
-    def _apply_score_activation(self, score, head_bias=None, tail_bias=None):
-        if not self.has_active_score_activation():
-            return score
-
-        bias = (head_bias + tail_bias) if (head_bias is not None and tail_bias is not None) else 0.0
-
-        # 1. Extract non-negative distance d >= 0 consistently across all MatrixSpace scorers
-        if self.score_mode == 'cosine':
-            # All scorers in 'cosine' mode return -geodesic_distance(q_m, t_m) (+ bias)
-            dist = (-(score - bias)).clamp_min(0.0)
-        elif self.model_name in ['TransE', 'RotatE', 'TransERR']:
-            margin = self.kge_scorer.margin_gamma.item()
-            dist = (margin - score).clamp_min(0.0)
-        elif self.model_name in ['MuRE', 'MuRP', 'AttH']:
-            dist = (-(score - bias)).clamp_min(0.0)
-        else:
-            raise ValueError(
-                f'score_activation requires distance-based scores '
-                f'(score_mode="cosine" or distance models), unsupported for {self.model_name} in inner-product mode.'
+    def _score_raw(self, sample, mode: str = 'single') -> torch.Tensor:
+        head, relation, tail, score_mode_arg, head_bias, tail_bias = self._lookup_triple(sample, mode)
+        if self.model_name in ['MuRE', 'MuRP']:
+            return self.kge_scorer.score(
+                head, relation, tail,
+                head_bias=head_bias, tail_bias=tail_bias, mode=score_mode_arg,
             )
+        return self.kge_scorer.score(head, relation, tail, mode=score_mode_arg)
 
-        # 2. Apply non-linear score activation h(x)
-        dist = self.score_activation(dist)
+    def compute_energy(
+        self,
+        sample,
+        mode: str = 'single',
+        use_act: bool = None,
+    ) -> torch.Tensor:
+        '''
+        Compute the energy E(h, r, t) for a given sample of triples (h, r, t).
+          - mode='single': sample [B, 3] -> [B]
+          - mode='head-batch'/'tail-batch': sample (triples [M, 3], cand_ids [M, C]) -> [M, C]
+        '''
+        raw_score = self._score_raw(sample, mode=mode)
+        if mode == 'single':
+            raw_score = raw_score.squeeze(-1)
 
-        # 3. Restore original score sign convention
         if self.score_mode == 'cosine':
-            return -dist + bias
-        if self.model_name in ['TransE', 'RotatE', 'TransERR']:
-            return self.kge_scorer.margin_gamma.item() - dist
-        return -dist + bias
+            raw_energy = -raw_score
+            if self.has_active_score_activation(force_act=use_act):
+                return self._apply_score_activation(raw_energy.clamp_min(0.0), force_act=use_act)
+            return raw_energy
 
-    def forward(self, sample, mode='single'):
+        if self.model_name in ['TransE', 'RotatE', 'pRotatE', 'TransERR']:
+            raw_dist = (self.margin_gamma - raw_score).clamp_min(0.0)
+            return self._apply_score_activation(raw_dist, force_act=use_act)
+
+        if self.model_name in ['MuRE', 'MuRP', 'AttH']:
+            raw_dist = (-raw_score).clamp_min(0.0)
+            return self._apply_score_activation(raw_dist, force_act=use_act)
+
+        # DistMult / ComplEx / QuatE ở chế độ distance (inner product)
+        return -raw_score
+
+    def forward(self, sample, mode: str = 'single') -> torch.Tensor:
+        raw_score = self._score_raw(sample, mode=mode)
+        if not self.has_active_score_activation():
+            return raw_score
+
+        if self.score_mode == 'cosine':
+            raw_dist = (-raw_score).clamp_min(0.0)
+            return -self._apply_score_activation(raw_dist)
+
+        if self.model_name in ['TransE', 'RotatE', 'pRotatE', 'TransERR']:
+            raw_dist = (self.margin_gamma - raw_score).clamp_min(0.0)
+            return self.margin_gamma - self._apply_score_activation(raw_dist)
+
+        if self.model_name in ['MuRE', 'MuRP', 'AttH']:
+            raw_dist = (-raw_score).clamp_min(0.0)
+            return -self._apply_score_activation(raw_dist)
+
+        return raw_score
+
+    def compute_energy_all_entities(
+        self,
+        positive_sample: torch.Tensor,
+        mode: str = 'tail-batch',
+        use_act: bool = False,
+        chunk_size: int = None,
+    ) -> torch.Tensor:
         '''
-        Calculate the score of a batch of triples in 'single', 'head-batch', or 'tail-batch' mode.
+        Tính ma trận năng lượng [M, nentity] với toàn bộ tập thực thể:
+        ưu tiên fast-path ma trận khi không kích hoạt activation/bias,
+        tự động chia chunk theo entity để tránh OOM khi cần.
         '''
-        head, relation, tail, score_mode, head_bias, tail_bias = self._lookup_triple(sample, mode)
-
-        if head_bias is not None:
-            score = self.kge_scorer.score(head, relation, tail, head_bias, tail_bias, score_mode)
-        else:
-            score = self.kge_scorer.score(head, relation, tail, score_mode)
-
-        return self._apply_score_activation(
-            score, head_bias=head_bias, tail_bias=tail_bias
+        scorer = self.kge_scorer
+        can_fast_path = (
+            not hasattr(self, 'head_bias')
+            and not self.tangent_entities
+            and self.model_name != 'pRotatE'
         )
+        if can_fast_path:
+            head = self.entity_embedding[positive_sample[:, 0]].unsqueeze(1)
+            relation = self.relation_embedding[positive_sample[:, 1]].unsqueeze(1)
+            tail = self.entity_embedding[positive_sample[:, 2]].unsqueeze(1)
+            enc_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
+            query = scorer.query_encoder(head, relation, tail, enc_mode).squeeze(1)
+            try:
+                scores = scorer.score_query_entities(query, self.entity_embedding)
+                if self.score_mode == 'cosine':
+                    raw_energy = (-scores).clamp_min(0.0)
+                elif self.model_name in ['TransE', 'RotatE', 'pRotatE', 'TransERR']:
+                    raw_energy = (self.margin_gamma - scores).clamp_min(0.0)
+                else:
+                    raw_energy = -scores
+                return self._apply_score_activation(raw_energy, force_act=use_act)
+            except NotImplementedError:
+                pass
+
+        nentity = self.nentity
+        batch_size = positive_sample.size(0)
+        device = positive_sample.device
+        if chunk_size is None or chunk_size <= 0:
+            entity_dim = self.entity_embedding.size(1)
+            bytes_budget = 512 * 1024 * 1024
+            per_entity = max(batch_size * entity_dim * 4 * 2, 1)
+            chunk_size = max(256, min(nentity, bytes_budget // per_entity))
+
+        chunks = []
+        for start in range(0, nentity, chunk_size):
+            end = min(start + chunk_size, nentity)
+            candidates = torch.arange(start, end, device=device, dtype=torch.long)
+            cand_ids = candidates.unsqueeze(0).expand(batch_size, -1)
+            chunks.append(
+                self.compute_energy((positive_sample, cand_ids), mode=mode, use_act=use_act)
+            )
+        return torch.cat(chunks, dim=1)
 
     def score_all_entities(self, positive_sample, mode='tail-batch'):
         '''

@@ -346,7 +346,7 @@ KGAU_UNIFORM_TERMS = [
 
 KGAU_GAMMA_KEY_BY_TERM = {term_key: gamma_key for term_key, gamma_key in KGAU_UNIFORM_TERMS}
 
-KGAU_FAMILY_LOSSES = ('kgau', 'kgmau', 'kgmamu')
+KGAU_FAMILY_LOSSES = ('kgau', 'kgmau', 'kgmamu', 'kgau_qs')
 
 def is_kgau_family_loss(args):
     return getattr(args, 'loss', '') in KGAU_FAMILY_LOSSES
@@ -639,7 +639,6 @@ class BaseKGAULoss(KGELoss):
             'use compute_kge_loss with positive_sample and mode.'
         )
 
-
 class KGAULoss(BaseKGAULoss):
     '''L = alignment_loss + Avg(uniformity_loss)_terms + regularization'''
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
@@ -686,6 +685,135 @@ class KGmAmULoss(BaseKGAULoss):
         )
 
 
+class KGAUQSLoss(BaseKGAULoss):
+    '''
+    Hybrid KGAU + Query Sampling Loss:
+      L = align_weight * mean(E(h, r, t)^p)
+          + gamma_q * L_unif(q) + gamma_y * L_unif(y) + gamma_e * L_unif(e)
+          + qs_gamma * tau_qs * mean_{q in B_tilde} logsumexp(-E(q, E) / tau_qs)
+          + regularization
+    '''
+    def __init__(self, args):
+        super().__init__(args)
+        self.align_weight = float(getattr(args, 'align_weight', 1.0))
+        self.align_power = int(getattr(args, 'align_power', 1))
+        if self.align_power < 1:
+            raise ValueError(f'align_power (p) must be >= 1, got {self.align_power}')
+
+        self.qs_gamma = float(getattr(args, 'qs_gamma', 0.5))
+        self.qs_sample_ratio = float(getattr(args, 'qs_sample_ratio', 0.1))
+        self.qs_temp = float(getattr(args, 'qs_temp', 1.0))
+        self.qs_entity_chunk_size = int(getattr(args, 'qs_entity_chunk_size', 4096))
+        self.qs_exclude_pos = bool(getattr(args, 'qs_exclude_pos', False))
+        self.use_act_in_loss = bool(getattr(args, 'use_act_in_loss', False))
+
+    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
+        dist = self._pairwise_distance(query_e, target_e, model)
+        if self.use_act_in_loss and model is not None:
+            dist = model._apply_score_activation(dist, force_act=True)
+        return dist.pow(self.align_power).mean() if self.align_power != 1 else dist.mean()
+
+    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
+        uniform_t = getattr(self.args, 'uniform_t', 4)
+        return chunked_pairwise_uniformity(
+            embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
+            space=space,
+        )
+
+    def compute_qs_uniformity(self, positive_sample, model, mode):
+        batch_size = positive_sample.size(0)
+        m = max(1, int(round(batch_size * self.qs_sample_ratio)))
+        perm = torch.randperm(batch_size, device=positive_sample.device)[:m]
+        sampled_triples = positive_sample[perm]  # [M, 3]
+
+        batch_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
+        all_energies = model.compute_energy_all_entities(
+            sampled_triples,
+            mode=batch_mode,
+            use_act=self.use_act_in_loss,
+            chunk_size=self.qs_entity_chunk_size,
+        )  # [M, nentity]
+
+        # Điểm tương đồng s(h, r, e') = -E(h, r, e')
+        scaled_logits = -all_energies / self.qs_temp
+
+        if self.qs_exclude_pos:
+            row_idx = torch.arange(m, device=positive_sample.device)
+            target_col = 0 if batch_mode == 'head-batch' else 2
+            pos_targets = sampled_triples[:, target_col]
+            scaled_logits = scaled_logits.clone()
+            scaled_logits[row_idx, pos_targets] = float('-inf')
+
+        lse = torch.logsumexp(scaled_logits, dim=-1)  # [M]
+        return (self.qs_temp * lse).mean()
+
+    def calculate_loss(self, head, relation, tail, model, mode, relation_idx=None, positive_sample=None):
+        zero = head.new_zeros(())
+
+        # 1. Alignment Loss bậc p trên năng lượng mô hình E(h, r, t)
+        if self.align_weight > 0.0:
+            if positive_sample is not None:
+                pos_energy = model.compute_energy(
+                    positive_sample, mode='single', use_act=self.use_act_in_loss
+                )
+                align_loss = (
+                    pos_energy.pow(self.align_power).mean()
+                    if self.align_power != 1
+                    else pos_energy.mean()
+                )
+            else:
+                query_e = model.query_encoder(head, relation, tail, mode=mode)
+                target_e = model.target_encoder(tail, head=head, relation=relation, mode=mode)
+                align_loss = self.compute_alignment(query_e, target_e, relation_idx=relation_idx, model=model)
+        else:
+            align_loss = zero
+
+        # 2. KGAU Uniformity (3 gammas q / y / e) - tự bỏ qua nếu gamma == 0
+        need_kgau_unif = any(
+            getattr(self.args, gamma_key, 0.0) > 0.0
+            for _, gamma_key in KGAU_UNIFORM_TERMS
+        )
+        if need_kgau_unif:
+            query_e = model.query_encoder(head, relation, tail, mode=mode)
+            target_e = model.target_encoder(tail, head=head, relation=relation, mode=mode)
+            uniform_loss_sum, _, uniform_log = self._compute_uniform_terms(
+                head, relation, tail, query_e, target_e, model
+            )
+        else:
+            uniform_loss_sum = zero
+            uniform_log = {}
+
+        # 3. Query Sampling Uniformity
+        if self.qs_gamma > 0.0:
+            if positive_sample is None:
+                raise ValueError('KGAUQSLoss requires positive_sample when qs_gamma > 0.')
+            qs_unif = self.compute_qs_uniformity(positive_sample, model, mode)
+        else:
+            qs_unif = zero
+
+        loss = (
+            self.align_weight * align_loss
+            + uniform_loss_sum
+            + self.qs_gamma * qs_unif
+        )
+
+        regularization_term, regularization_log = regularization(
+            model, self.args.regularization_coeff, p=self.args.regularization_p
+        )
+        if regularization_term is not None:
+            loss = loss + regularization_term
+
+        log = {
+            **regularization_log,
+            **uniform_log,
+            'align_loss': align_loss.item(),
+            'uniform_loss': uniform_loss_sum.item(),
+            'qs_uniform': qs_unif.item(),
+            'loss': loss.item(),
+        }
+        return loss, log
+
+
 LOSS_REGISTRY = {
     'se': SquaredErrorLoss,
     'hinge': PointwiseHingeLoss,
@@ -697,6 +825,7 @@ LOSS_REGISTRY = {
     'kgau': KGAULoss,
     'kgmau': KGmAULoss,
     'kgmamu': KGmAmULoss,
+    'kgau_qs': KGAUQSLoss,
 }
 
 def get_loss(args):
@@ -717,7 +846,14 @@ def compute_kge_loss(positive_score, negative_score, subsampling_weight, model, 
         head = model.entity_embedding[positive_sample[:, 0]]
         relation = model.relation_embedding[positive_sample[:, 1]]
         tail = model.entity_embedding[positive_sample[:, 2]]
-        return get_loss(args).calculate_loss(
+        loss_fn = get_loss(args)
+        if loss_name == 'kgau_qs':
+            return loss_fn.calculate_loss(
+                head, relation, tail, model, mode,
+                relation_idx=positive_sample[:, 1],
+                positive_sample=positive_sample,
+            )
+        return loss_fn.calculate_loss(
             head, relation, tail, model, mode, relation_idx=positive_sample[:, 1]
         )
     loss_fn = get_loss(args)

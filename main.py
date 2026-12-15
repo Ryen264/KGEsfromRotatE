@@ -115,14 +115,19 @@ def parse_args(args=None):
                         help='Norm p for Lp distance/normalization override (default: None)')
 
     # Score activation parameters
-    parser.add_argument('--score_activation', type=str, default='none',
-                        choices=['none', 'hanon', 'halin', 'xex', 'arctanh', 'temp', 'relu_shift'])
+    parser.add_argument('--score_activation',
+        type=lambda v: 'none' if v is None or str(v).lower() in ('none', 'null') else str(v).lower(),
+        default='none',
+        choices=['none', 'hanon', 'halin', 'xex', 'arctanh', 'temp', 'relu_shift'],
+    )
     parser.add_argument('--act_beta', type=float, default=3.0)
     parser.add_argument('--act_gamma', type=float, default=10.0)
     parser.add_argument('--act_midpoint', type=float, default=1.0)
     parser.add_argument('--act_temp', type=float, default=0.5)
     parser.add_argument('--act_margin', type=float, default=0.0)
     parser.add_argument('--act_scale', type=float, default=2.1)
+    parser.add_argument('--act_train_only', default=True,
+                        type=lambda v: str(v).lower() in ('true', '1', 'yes'))
     
     parser.add_argument('--test_batch_size', default=4, type=int)
     parser.add_argument('--uni_weight', action='store_true')
@@ -138,7 +143,7 @@ def parse_args(args=None):
     parser.add_argument('--log_epochs', default=1, type=int)
 
     parser.add_argument('--loss', default='sans', type=str,
-                        choices=['se', 'hinge', 'bce', 'mr', 'bpr', 'ce', 'sans', 'kgau', 'kgmau', 'kgmamu'])
+                        choices=['se', 'hinge', 'bce', 'mr', 'bpr', 'ce', 'sans', 'kgau', 'kgmau', 'kgmamu', 'kgau_qs'])
 
     # KGAU family parameters
     parser.add_argument('--align_margin', default=0.0, type=float)
@@ -149,6 +154,16 @@ def parse_args(args=None):
     parser.add_argument('--uniform-gamma-q', dest='uniform_gamma_q', default=1.0, type=float)
     parser.add_argument('--uniform-gamma-y', dest='uniform_gamma_y', default=1.0, type=float)
     parser.add_argument('--uniform-gamma-e', dest='uniform_gamma_e', default=0.0, type=float)
+
+    # KGAU-QS hybrid loss parameters
+    parser.add_argument('--align_weight', default=1.0, type=float)
+    parser.add_argument('--align_power', default=1, type=int)
+    parser.add_argument('--qs_gamma', default=0.5, type=float)
+    parser.add_argument('--qs_sample_ratio', default=0.1, type=float)
+    parser.add_argument('--qs_temp', default=1.0, type=float)
+    parser.add_argument('--qs_entity_chunk_size', default=4096, type=int)
+    parser.add_argument('--qs_exclude_pos', action='store_true')
+    parser.add_argument('--use_act_in_loss', action='store_true')
 
     parser.add_argument('--gamma_linear_schedule', action='store_true')
     parser.add_argument('--gamma_schedule_end', default=0.1, type=float)
@@ -164,6 +179,8 @@ def parse_args(args=None):
     # =========================================================================
     parser.set_defaults(**defaults)
     parsed_args = parser.parse_args(remaining_argv)
+    if parsed_args.score_activation is None:
+        parsed_args.score_activation = 'none'
     parsed_args.config_file = known_args.config_file
 
     # 1. Tự động nhận diện GPU
@@ -216,6 +233,7 @@ def override_config(args):
     args.act_temp = argparse_dict.get('act_temp', 0.5)
     args.act_margin = argparse_dict.get('act_margin', 0.0)
     args.act_scale = argparse_dict.get('act_scale', 2.1)
+    args.act_train_only = argparse_dict.get('act_train_only', True)
 
 
 def save_model(model, optimizer, save_variable_list, args, checkpoint_name='checkpoint'):
@@ -337,7 +355,8 @@ def main(args):
     score_activation = get_score_activation(args)
 
     if not getattr(score_activation, 'is_identity', True):
-        print(f"ScoreActivation: {args.score_activation} (train-only)")
+        act_scope = "train-only" if getattr(args, 'act_train_only', True) else "train+eval"
+        print(f"ScoreActivation: {args.score_activation} ({act_scope})")
 
     print('Model:', args.model)
     print(f'MatrixSpace: k={space.k}, kappa={space.kappa_float}, norm={space.norm_mode}, dist={space.dist_mode}')
@@ -363,6 +382,7 @@ def main(args):
         score_mode=resolve_score_mode(args),
         norm_p=getattr(args, 'norm_p', None),
         score_activation=score_activation,
+        act_train_only=getattr(args, 'act_train_only', True),
         space=space,
     )
 
