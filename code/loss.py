@@ -9,14 +9,13 @@ Includes:
 5. Bayesian Personalized Ranking Loss
 6. Cross-Entropy Loss
 7. Self-Adversarial Negative Sampling Loss
-8. KGAU family losses (KGAU, KGMau, KGMamu)
+8. KGAU family losses (KGAU, KGmAU, KGmAmU, KGAU-QS)
 """
 
 import math
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from .space import MatrixSpace, build_space
@@ -36,18 +35,17 @@ def regularization(model, coeff, p):
         return None, {}
 
     regularization_term = coeff * (
-        model.entity_embedding.norm(p = p)**p +
-        model.relation_embedding.norm(p = p)**p
+        model.entity_embedding.norm(p=p) ** p +
+        model.relation_embedding.norm(p=p) ** p
     )
     return regularization_term, {'regularization': regularization_term.item()}
 
 
 def weighted_mean(loss, subsampling_weight, uni_weight):
-    if uni_weight:
+    if uni_weight or subsampling_weight is None:
         return loss.mean()
     weight = subsampling_weight.view(-1)
-    loss = loss.view(-1)
-    return (weight * loss).sum() / weight.sum()
+    return (weight * loss.reshape(-1)).sum() / weight.sum()
 
 
 class KGELoss:
@@ -57,6 +55,18 @@ class KGELoss:
     def __call__(self, positive_score, negative_score, subsampling_weight, model):
         raise NotImplementedError
 
+    def _weighted_mean(self, loss, subsampling_weight):
+        return weighted_mean(loss, subsampling_weight, getattr(self.args, 'uni_weight', False))
+
+    def _finalize(self, loss, model, extra_log=None):
+        '''Add regularization to `loss` and build the log dict (regularization, extras, loss).'''
+        regularization_term, regularization_log = regularization(
+            model, self.args.regularization_coeff, p=self.args.regularization_p
+        )
+        if regularization_term is not None:
+            loss = loss + regularization_term
+        return loss, {**regularization_log, **(extra_log or {}), 'loss': loss.item()}
+
 
 class SquaredErrorLoss(KGELoss):
     '''
@@ -64,25 +74,11 @@ class SquaredErrorLoss(KGELoss):
     L = 1/2 * (f(x)-y)^2 + regularization
     '''
 
-    def _weighted_mean(self, loss, subsampling_weight):
-        return weighted_mean(loss, subsampling_weight, self.args.uni_weight)
-
     def __call__(self, positive_score, negative_score, subsampling_weight, model):
         positive_loss = (positive_score.squeeze(dim=1) - 1).pow(2)
         negative_loss = negative_score.pow(2).mean(dim=1)
         loss = self._weighted_mean((positive_loss + negative_loss) / 2, subsampling_weight)
-
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
-        )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-
-        log = {
-            **regularization_log,
-            'loss': loss.item()
-        }
-        return loss, log
+        return self._finalize(loss, model)
 
 
 class PointwiseHingeLoss(KGELoss):
@@ -91,26 +87,12 @@ class PointwiseHingeLoss(KGELoss):
     L = max(0, margin - l * score) + regularization
     '''
 
-    def _weighted_mean(self, loss, subsampling_weight):
-        return weighted_mean(loss, subsampling_weight, self.args.uni_weight)
-
     def __call__(self, positive_score, negative_score, subsampling_weight, model):
         margin = self.args.margin_gamma
         positive_loss = F.relu(margin - positive_score.squeeze(dim=1))
         negative_loss = F.relu(margin + negative_score).mean(dim=1)
         loss = self._weighted_mean((positive_loss + negative_loss) / 2, subsampling_weight)
-
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
-        )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-
-        log = {
-            **regularization_log,
-            'loss': loss.item()
-        }
-        return loss, log
+        return self._finalize(loss, model)
 
 
 class BinaryCrossEntropyLoss(KGELoss):
@@ -126,37 +108,27 @@ class BinaryCrossEntropyLoss(KGELoss):
         - KvsAll: labels are multi-hot over known training completions
 
     Pos/neg are averaged separately so 1vsAll/KvsAll match NegSamp BCE.
-    A plain mean over all entities is dominated by negatives (|E| ≫ k) and
+    A plain mean over all entities is dominated by negatives (|E| >> k) and
     collapses to predicting near-zero probability for every candidate.
     '''
 
-    def _weighted_mean(self, loss, subsampling_weight):
-        return weighted_mean(loss, subsampling_weight, self.args.uni_weight)
-
     def _from_pos_neg(self, positive_score, negative_score, subsampling_weight):
+        positive_score = positive_score.squeeze(dim=1)
         positive_loss = F.binary_cross_entropy_with_logits(
-            positive_score.squeeze(dim=1),
-            torch.ones(positive_score.size(0), device=positive_score.device),
-            reduction='none',
+            positive_score, torch.ones_like(positive_score), reduction='none',
         )
         negative_loss = F.binary_cross_entropy_with_logits(
-            negative_score,
-            torch.zeros_like(negative_score),
-            reduction='none',
+            negative_score, torch.zeros_like(negative_score), reduction='none',
         ).mean(dim=1)
         return self._weighted_mean((positive_loss + negative_loss) / 2, subsampling_weight)
 
     def _from_labels(self, scores, labels, subsampling_weight):
-        labels = labels.float()
-        bce = F.binary_cross_entropy_with_logits(scores, labels, reduction='none')
-        pos_mask = labels > 0.5
-        neg_mask = ~pos_mask
-        pos_denom = pos_mask.sum(dim=1).clamp_min(1).to(bce.dtype)
-        neg_denom = neg_mask.sum(dim=1).clamp_min(1).to(bce.dtype)
-        positive_loss = (bce * pos_mask.to(bce.dtype)).sum(dim=1) / pos_denom
-        negative_loss = (bce * neg_mask.to(bce.dtype)).sum(dim=1) / neg_denom
-        per_sample = (positive_loss + negative_loss) / 2
-        return self._weighted_mean(per_sample, subsampling_weight)
+        bce = F.binary_cross_entropy_with_logits(scores, labels.float(), reduction='none')
+        pos_mask = (labels > 0.5).to(bce.dtype)
+        neg_mask = 1.0 - pos_mask
+        positive_loss = (bce * pos_mask).sum(dim=1) / pos_mask.sum(dim=1).clamp_min(1.0)
+        negative_loss = (bce * neg_mask).sum(dim=1) / neg_mask.sum(dim=1).clamp_min(1.0)
+        return self._weighted_mean((positive_loss + negative_loss) / 2, subsampling_weight)
 
     def __call__(self, positive_score, negative_score, subsampling_weight, model,
                  scores=None, labels=None, **_kwargs):
@@ -164,17 +136,7 @@ class BinaryCrossEntropyLoss(KGELoss):
             loss = self._from_labels(scores, labels, subsampling_weight)
         else:
             loss = self._from_pos_neg(positive_score, negative_score, subsampling_weight)
-
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
-        )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-        log = {
-            **regularization_log,
-            'loss': loss.item()
-        }
-        return loss, log
+        return self._finalize(loss, model)
 
 
 class MarginRankingLoss(KGELoss):
@@ -183,28 +145,12 @@ class MarginRankingLoss(KGELoss):
     L = max(0, margin - positive_score + negative_score) + regularization
     '''
 
-    def _weighted_mean(self, loss, subsampling_weight):
-        return weighted_mean(loss, subsampling_weight, self.args.uni_weight)
-
     def __call__(self, positive_score, negative_score, subsampling_weight, model):
-        positive_expanded = positive_score.expand_as(negative_score)
-        target = torch.ones_like(negative_score)
-        per_sample_loss = F.margin_ranking_loss(
-            positive_expanded, negative_score, target,
-            margin=self.args.margin_gamma, reduction='none',
+        per_sample_loss = F.relu(
+            self.args.margin_gamma - positive_score + negative_score
         ).mean(dim=1)
         loss = self._weighted_mean(per_sample_loss, subsampling_weight)
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
-        )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-
-        log = {
-            **regularization_log,
-            'loss': loss.item()
-        }
-        return loss, log
+        return self._finalize(loss, model)
 
 
 class BayesianPersonalizedRankingLoss(KGELoss):
@@ -213,25 +159,10 @@ class BayesianPersonalizedRankingLoss(KGELoss):
     L = -log(sigmoid(f(x+) - f(x-))) + regularization
     '''
 
-    def _weighted_mean(self, loss, subsampling_weight):
-        return weighted_mean(loss, subsampling_weight, self.args.uni_weight)
-
     def __call__(self, positive_score, negative_score, subsampling_weight, model):
-        positive_expanded = positive_score.expand_as(negative_score)
-        per_sample_loss = -F.logsigmoid(positive_expanded - negative_score).mean(dim=1)
+        per_sample_loss = -F.logsigmoid(positive_score - negative_score).mean(dim=1)
         loss = self._weighted_mean(per_sample_loss, subsampling_weight)
-
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
-        )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-
-        log = {
-            **regularization_log,
-            'loss': loss.item()
-        }
-        return loss, log
+        return self._finalize(loss, model)
 
 
 class CrossEntropyLoss(KGELoss):
@@ -248,26 +179,20 @@ class CrossEntropyLoss(KGELoss):
               L = - sum_c y_c log softmax(scores)_c / sum_c y_c
     '''
 
-    def _weighted_mean(self, loss, subsampling_weight):
-        return weighted_mean(loss, subsampling_weight, self.args.uni_weight)
-
     def _from_pos_neg(self, positive_score, negative_score, subsampling_weight):
         scores = torch.cat([positive_score, negative_score], dim=1)
         target = torch.zeros(scores.size(0), dtype=torch.long, device=scores.device)
-        return self._weighted_mean(
-            F.cross_entropy(scores, target, reduction='none'),
-            subsampling_weight,
-        )
+        per_sample = F.cross_entropy(scores, target, reduction='none')
+        return self._weighted_mean(per_sample, subsampling_weight)
 
     def _from_labels(self, scores, labels, subsampling_weight):
-        if labels.dtype in (torch.long, torch.int64, torch.int32) and labels.dim() == 1:
+        if labels.dim() == 1 and labels.dtype in (torch.int32, torch.int64):
             per_sample = F.cross_entropy(scores, labels.long(), reduction='none')
         else:
+            # Multi-label softmax CE (LibKGE-style shared softmax over entities).
             labels = labels.float()
             log_probs = F.log_softmax(scores, dim=1)
-            # Multi-label softmax CE (LibKGE-style shared softmax over entities).
-            denom = labels.sum(dim=1).clamp_min(1.0)
-            per_sample = -(labels * log_probs).sum(dim=1) / denom
+            per_sample = -(labels * log_probs).sum(dim=1) / labels.sum(dim=1).clamp_min(1.0)
         return self._weighted_mean(per_sample, subsampling_weight)
 
     def __call__(self, positive_score, negative_score, subsampling_weight, model,
@@ -276,18 +201,7 @@ class CrossEntropyLoss(KGELoss):
             loss = self._from_labels(scores, labels, subsampling_weight)
         else:
             loss = self._from_pos_neg(positive_score, negative_score, subsampling_weight)
-
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
-        )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-
-        log = {
-            **regularization_log,
-            'loss': loss.item()
-        }
-        return loss, log
+        return self._finalize(loss, model)
 
 
 class SelfAdversarialNegativeSamplingLoss(KGELoss):
@@ -303,49 +217,36 @@ class SelfAdversarialNegativeSamplingLoss(KGELoss):
     detached softmax(alpha * score). This loss must not recompute softmax.
     '''
 
-    def _weighted_mean(self, loss, subsampling_weight):
-        return weighted_mean(loss, subsampling_weight, self.args.uni_weight)
-
     def _positive_sample_loss(self, positive_score, subsampling_weight):
-        # RotatE: positive_sample_loss = -weighted_mean(logsigmoid(positive_score))
         positive_log_prob = F.logsigmoid(positive_score).squeeze(dim=1)
         return -self._weighted_mean(positive_log_prob, subsampling_weight)
 
-    def _resolve_negative_weights(self, negative_score, negative_weights):
-        if negative_weights is not None:
-            return negative_weights
-        # Fallback when caller did not pass strategy weights (e.g. unit tests).
-        from .strategy import get_strategy
-        return get_strategy(self.args).weight_negatives(negative_score)
-
     def _negative_sample_loss(self, negative_score, subsampling_weight, negative_weights=None):
-        weights = self._resolve_negative_weights(negative_score, negative_weights)
-        negative_log_prob = (weights * F.logsigmoid(-negative_score)).sum(dim=1)
+        if negative_weights is None:
+            # Fallback when caller did not pass strategy weights (e.g. unit tests).
+            from .strategy import get_strategy
+            negative_weights = get_strategy(self.args).weight_negatives(negative_score)
+        negative_log_prob = (negative_weights * F.logsigmoid(-negative_score)).sum(dim=1)
         return -self._weighted_mean(negative_log_prob, subsampling_weight)
 
     def __call__(self, positive_score, negative_score, subsampling_weight, model,
                  negative_weights=None):
-        positive_sample_loss_val = self._positive_sample_loss(positive_score, subsampling_weight)
-        negative_sample_loss_val = self._negative_sample_loss(
+        positive_loss = self._positive_sample_loss(positive_score, subsampling_weight)
+        negative_loss = self._negative_sample_loss(
             negative_score, subsampling_weight, negative_weights=negative_weights,
         )
-
-        loss = (positive_sample_loss_val + negative_sample_loss_val) / 2
-
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
+        return self._finalize(
+            (positive_loss + negative_loss) / 2, model,
+            {
+                'positive_sample_loss': positive_loss.item(),
+                'negative_sample_loss': negative_loss.item(),
+            },
         )
-        if regularization_term is not None:
-            loss = loss + regularization_term
 
-        log = {
-            **regularization_log,
-            'positive_sample_loss': positive_sample_loss_val.item(),
-            'negative_sample_loss': negative_sample_loss_val.item(),
-            'loss': loss.item()
-        }
-        return loss, log
 
+# =============================================================================
+# KGAU family
+# =============================================================================
 
 KGAU_UNIFORM_TERMS = [
     ('query', 'uniform_gamma_q'),
@@ -353,103 +254,83 @@ KGAU_UNIFORM_TERMS = [
     ('entity', 'uniform_gamma_e'),
 ]
 
-KGAU_GAMMA_KEY_BY_TERM = {term_key: gamma_key for term_key, gamma_key in KGAU_UNIFORM_TERMS}
+KGAU_GAMMA_KEY_BY_TERM = dict(KGAU_UNIFORM_TERMS)
 
 KGAU_FAMILY_LOSSES = ('kgau', 'kgmau', 'kgmamu', 'kgau_qs')
+
 
 def is_kgau_family_loss(args):
     return getattr(args, 'loss', '') in KGAU_FAMILY_LOSSES
 
-def resolve_uniform_pair_chunk_size(n, dim, explicit=256):
+
+def resolve_uniform_pair_chunk_size(n, explicit=256):
     '''
     Pair-block width C for chunked uniformity (exact i<j reduction).
 
     explicit > 0: use min(explicit, n) (config/CLI default 256).
-    explicit <= 0: no blocking — use full n (may OOM on large batches).
+    explicit <= 0: no blocking - use full n (may OOM on large batches).
     '''
     if n <= 1:
-        return max(n, 1)
+        return 1
     chunk = int(explicit or 0)
-    if chunk <= 0:
-        return n
-    return min(chunk, n)
+    return n if chunk <= 0 else min(chunk, n)
+
+
+def _chunked_pairwise_log_mean_exp(x, exponent_fn, pair_chunk_size, space):
+    '''
+    Exact log( mean_{i<j} exp(exponent_fn(d_kappa(x_i, x_j)^2)) ), computed block-wise
+    through MatrixSpace.pairwise_sqdist. Uses logsumexp so it never underflows to log(0).
+    '''
+    if space is None:
+        space = MatrixSpace(block_size=1, curvature=0.0)
+    x = space.project_manifold(x)
+
+    n = x.size(0)
+    if n < 2:
+        return (x * 0).sum()
+
+    chunk = resolve_uniform_pair_chunk_size(n, pair_chunk_size)
+    block_lse, count = [], 0
+
+    for i0 in range(0, n, chunk):
+        xi = x[i0:i0 + chunk]
+        for j0 in range(i0, n, chunk):
+            xj = x[j0:j0 + chunk]
+            sq = space.pairwise_sqdist(xi, xj)
+            if i0 == j0:  # diagonal block: keep only i < j
+                upper = torch.ones(sq.shape, device=x.device, dtype=torch.bool).triu(diagonal=1)
+                sq = sq.masked_select(upper)
+            else:
+                sq = sq.reshape(-1)
+            if sq.numel() == 0:
+                continue
+            block_lse.append(torch.logsumexp(exponent_fn(sq), dim=0))
+            count += sq.numel()
+
+    return torch.logsumexp(torch.stack(block_lse), dim=0) - math.log(count)
 
 
 def chunked_pairwise_uniformity(x, uniform_t=4, pair_chunk_size=0, space: MatrixSpace = None):
     '''
-    Exact Wang-Isola uniformity: log(mean_{i<j} exp(-t * d_\kappa(x_i, x_j)^2))
+    Exact Wang-Isola uniformity: log(mean_{i<j} exp(-t * d_kappa(x_i, x_j)^2))
     computed uniformly via MatrixSpace.
     '''
-    if space is None:
-        space = MatrixSpace(block_size=1, curvature=0.0)
-    x = space.project_manifold(x)
-
-    n = x.size(0)
-    if n < 2:
-        return (x * 0).sum()
-
-    chunk = resolve_uniform_pair_chunk_size(n, x.size(1), pair_chunk_size)
-    sum_exp = x.new_zeros(())
-    count = 0
-
-    for i0 in range(0, n, chunk):
-        i1 = min(i0 + chunk, n)
-        xi = x[i0:i1]
-        for j0 in range(i0, n, chunk):
-            j1 = min(j0 + chunk, n)
-            xj = x[j0:j1]
-            sq = space.pairwise_sqdist(xi, xj)
-            if i0 == j0:
-                tri = torch.triu(
-                    torch.ones(i1 - i0, j1 - j0, device=x.device, dtype=torch.bool),
-                    diagonal=1,
-                )
-                vals = sq.masked_select(tri)
-            else:
-                vals = sq.reshape(-1)
-            sum_exp = sum_exp + (-uniform_t * vals).exp().sum()
-            count += vals.numel()
-
-    return (sum_exp / max(count, 1)).log()
+    return _chunked_pairwise_log_mean_exp(
+        x, lambda sq: -uniform_t * sq, pair_chunk_size, space,
+    )
 
 
-def chunked_pairwise_margin_uniformity(x, uniform_margin=2.0, uniform_t=4, pair_chunk_size=0, space: MatrixSpace = None):
+def chunked_pairwise_margin_uniformity(x, uniform_margin=2.0, uniform_t=4, pair_chunk_size=0,
+                                       space: MatrixSpace = None):
     '''
     Exact soft-margin uniformity:
-    log(mean_{i<j} exp(t * ReLU(m - d_\kappa(x_i, x_j)^2)))
+    log(mean_{i<j} exp(t * ReLU(m - d_kappa(x_i, x_j)^2)))
     computed uniformly via MatrixSpace.
     '''
-    if space is None:
-        space = MatrixSpace(block_size=1, curvature=0.0)
-    x = space.project_manifold(x)
+    return _chunked_pairwise_log_mean_exp(
+        x, lambda sq: uniform_t * F.relu(uniform_margin - sq), pair_chunk_size, space,
+    )
 
-    n = x.size(0)
-    if n < 2:
-        return (x * 0).sum()
-
-    chunk = resolve_uniform_pair_chunk_size(n, x.size(1), pair_chunk_size)
-    sum_exp = x.new_zeros(())
-    count = 0
-
-    for i0 in range(0, n, chunk):
-        i1 = min(i0 + chunk, n)
-        xi = x[i0:i1]
-        for j0 in range(i0, n, chunk):
-            j1 = min(j0 + chunk, n)
-            xj = x[j0:j1]
-            sq = space.pairwise_sqdist(xi, xj)
-            if i0 == j0:
-                tri = torch.triu(
-                    torch.ones(i1 - i0, j1 - j0, device=x.device, dtype=torch.bool),
-                    diagonal=1,
-                )
-                vals = sq.masked_select(tri)
-            else:
-                vals = sq.reshape(-1)
-            sum_exp = sum_exp + F.relu(uniform_margin - vals).mul(uniform_t).exp().sum()
-            count += vals.numel()
-
-    return (sum_exp / max(count, 1)).log()
 
 def get_kgau_uniform_embeddings(head, relation, tail, query_e, target_e, term_key):
     if term_key == 'query':
@@ -467,17 +348,27 @@ def get_kgau_uniform_embeddings(head, relation, tail, query_e, target_e, term_ke
     raise ValueError('Unknown KGAU uniform term key: {}'.format(term_key))
 
 
+# -----------------------------------------------------------------------------
+# Schedules
+# -----------------------------------------------------------------------------
+
+def _schedule_progress(args, epoch, start_key, span_key):
+    '''Linear progress in [0, 1] from `start_key` over `span_key` epochs; None if span <= 0.'''
+    if epoch is None:
+        epoch = getattr(args, 'current_epoch', 0)
+    start_epoch = getattr(args, start_key, 0)
+    span = getattr(args, span_key, 0) or getattr(args, 'epochs', 1)
+    if span <= 0:
+        return None
+    return max(0.0, min(1.0, float(epoch - start_epoch) / float(span)))
+
+
 def get_kgau_gamma_schedule_mult(args, epoch=None):
     if not getattr(args, 'gamma_linear_schedule', False):
         return 1.0
-    if epoch is None:
-        epoch = getattr(args, 'current_epoch', 0)
-    start_epoch = getattr(args, 'gamma_schedule_start_epoch', 0)
-    span = getattr(args, 'gamma_schedule_epochs', 0) or getattr(args, 'epochs', 1)
-    if span <= 0:
+    progress = _schedule_progress(args, epoch, 'gamma_schedule_start_epoch', 'gamma_schedule_epochs')
+    if progress is None:
         return 1.0
-    progress = float(epoch - start_epoch) / float(span)
-    progress = max(0.0, min(1.0, progress))
     end_mult = getattr(args, 'gamma_schedule_end', 0.1)
     return 1.0 + progress * (end_mult - 1.0)
 
@@ -495,14 +386,9 @@ def get_qs_gamma_schedule_mult(args, epoch=None):
     '''
     if not getattr(args, 'qs_warmup_schedule', False):
         return 1.0
-    if epoch is None:
-        epoch = getattr(args, 'current_epoch', 0)
-    start_epoch = getattr(args, 'qs_warmup_start_epoch', 0)
-    span = getattr(args, 'qs_warmup_epochs', 0) or getattr(args, 'epochs', 1)
-    if span <= 0:
+    progress = _schedule_progress(args, epoch, 'qs_warmup_start_epoch', 'qs_warmup_epochs')
+    if progress is None:
         return 1.0
-    progress = float(epoch - start_epoch) / float(span)
-    progress = max(0.0, min(1.0, progress))
     start_mult = max(0.0, min(1.0, float(getattr(args, 'qs_warmup_start_mult', 0.0))))
     return start_mult + progress * (1.0 - start_mult)
 
@@ -518,14 +404,13 @@ def set_qs_entity_stats(train_triples, nentity: int):
     Không đếm đúp self-loop (h == t) vì rút 1 triple chỉ đưa thực thể đó vào batch 1 lần.
     '''
     global _QS_ENTITY_LOG1M_P_SINGLE, _QS_ENTITY_NENTITY
-    counts = np.zeros(nentity, dtype=np.int64)
-    num_triples = 0
-    for h, _, t in train_triples:
-        h_i, t_i = int(h), int(t)
-        counts[h_i] += 1
-        if t_i != h_i:
-            counts[t_i] += 1
-        num_triples += 1
+    triples = np.asarray(train_triples, dtype=np.int64).reshape(-1, 3)
+    heads, tails = triples[:, 0], triples[:, 2]
+    counts = (
+        np.bincount(heads, minlength=nentity)
+        + np.bincount(tails[tails != heads], minlength=nentity)
+    )
+    num_triples = len(triples)
 
     if num_triples > 0:
         p_single = np.clip(counts.astype(np.float64) / float(num_triples), 0.0, 1.0 - 1e-12)
@@ -537,48 +422,62 @@ def set_qs_entity_stats(train_triples, nentity: int):
     _QS_ENTITY_NENTITY = int(nentity)
 
 
+# -----------------------------------------------------------------------------
+# Optimizer
+# -----------------------------------------------------------------------------
+
+_TORCH_OPTIMIZERS = {
+    'adam': torch.optim.Adam,
+    'adagrad': torch.optim.Adagrad,
+    'sgd': torch.optim.SGD,
+}
+_GEOOPT_OPTIMIZERS = {
+    'radam': 'RiemannianAdam',
+    'riemannianadam': 'RiemannianAdam',
+    'rsgd': 'RiemannianSGD',
+    'riemanniansgd': 'RiemannianSGD',
+}
+
+
+def _get_optimizer_class(name):
+    if name in _TORCH_OPTIMIZERS:
+        return _TORCH_OPTIMIZERS[name]
+    if name in _GEOOPT_OPTIMIZERS:
+        try:
+            import geoopt.optim as geoopt_optim
+        except ImportError as e:
+            raise ImportError(
+                "Vui lòng cài đặt geoopt (pip install geoopt) để dùng optimizer '{}'".format(name)
+            ) from e
+        return getattr(geoopt_optim, _GEOOPT_OPTIMIZERS[name])
+    raise ValueError('Unknown optimizer: {!r}. Supported: {}'.format(
+        name, sorted([*_TORCH_OPTIMIZERS, *_GEOOPT_OPTIMIZERS])
+    ))
+
+
 def build_training_optimizer(model, args):
-    lr = args.learning_rate
-    opt_name = getattr(args, 'optimizer', 'Adam').lower()
-
-    # Hàm hỗ trợ map tên optimizer sang Class tương ứng
-    def get_optimizer_class(name):
-        if name == 'adam':
-            return torch.optim.Adam
-        elif name == 'adagrad':
-            return torch.optim.Adagrad
-        elif name == 'sgd':
-            return torch.optim.SGD
-        elif name in ['radam', 'riemannianadam']:
-            try:
-                from geoopt.optim import RiemannianAdam
-                return RiemannianAdam
-            except ImportError:
-                raise ImportError("Vui lòng cài đặt geoopt (pip install geoopt) để dùng RiemannianAdam cho MuRP")
-        elif name in ['rsgd', 'riemanniansgd']:
-            try:
-                from geoopt.optim import RiemannianSGD
-                return RiemannianSGD
-            except ImportError:
-                raise ImportError("Vui lòng cài đặt geoopt (pip install geoopt) để dùng RiemannianSGD cho MuRP")
-        else:
-            return torch.optim.Adam # Fallback mặc định
-
-    OptClass = get_optimizer_class(opt_name)
+    opt_class = _get_optimizer_class(str(getattr(args, 'optimizer', 'Adam')).lower())
     embedding_params = [p for p in model.parameters() if p.requires_grad]
-    return OptClass([{'params': embedding_params, 'lr': lr, 'name': 'embeddings'}])
+    return opt_class([{'params': embedding_params, 'lr': args.learning_rate, 'name': 'embeddings'}])
+
 
 def set_optimizer_learning_rates(optimizer, lr):
     for group in optimizer.param_groups:
         group['lr'] = lr
 
 
+# -----------------------------------------------------------------------------
+# KGAU losses
+# -----------------------------------------------------------------------------
+
 class BaseKGAULoss(KGELoss):
     '''
-    Base class for KGAU family losses. 
-    Handles uniform terms computation, logging, and regularization
+    Base class for KGAU family losses.
+    Handles alignment, uniform terms computation, logging, and regularization
     through the unified MatrixSpace interface.
     '''
+    uses_align_margin = False  # KGmAU / KGmAmU: ReLU(d - align_margin)
+
     def __init__(self, args):
         super().__init__(args)
         self._default_space = build_space(args)
@@ -598,26 +497,32 @@ class BaseKGAULoss(KGELoss):
 
     def _pairwise_distance(self, query_e, target_e, model):
         space = self._get_space(model)
-        q_m = space.project_manifold(query_e)
-        t_m = space.project_manifold(target_e)
-        return space.geodesic_distance(q_m, t_m)
+        return space.geodesic_distance(
+            space.project_manifold(query_e), space.project_manifold(target_e)
+        )
 
-    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
-        raise NotImplementedError
-
-    def _compute_alignment_term(self, dist, relation_idx, model, margin=0.0):
+    def _compute_alignment_term(self, dist, margin=0.0):
         '''
         Unified alignment objective for KGAU / KGmAU / KGmAmU:
-        pure manifold alignment c_r * ReLU(d - m)^alpha so alignment
-        and Gaussian uniformity remain metric-consistent.
+        ReLU(d - m)^alpha (m = 0 -> d^alpha), so alignment and Gaussian
+        uniformity remain metric-consistent.
         '''
         align_alpha = getattr(self.args, 'align_alpha', 2.0)
         base_dist = F.relu(dist - margin) if margin > 0.0 else dist
-        align_term = base_dist.pow(align_alpha) if align_alpha != 1.0 else base_dist
-        return align_term
+        return base_dist.pow(align_alpha)
+
+    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
+        margin = getattr(self.args, 'align_margin', 0.0) if self.uses_align_margin else 0.0
+        dist = self._pairwise_distance(query_e, target_e, model)
+        return self._compute_alignment_term(dist, margin=margin).mean()
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
-        raise NotImplementedError
+        return chunked_pairwise_uniformity(
+            embeddings,
+            uniform_t=getattr(self.args, 'uniform_t', 4),
+            pair_chunk_size=self._pair_chunk_size(),
+            space=space,
+        )
 
     def _pair_chunk_size(self):
         return int(getattr(self.args, 'uniform_pair_chunk_size', 256) or 0)
@@ -626,9 +531,8 @@ class BaseKGAULoss(KGELoss):
         uniform_loss_sum = query_e.new_zeros(())
         uniform_count = 0
         uniform_log = {}
-        epoch = getattr(self.args, 'current_epoch', 0)
         use_schedule = getattr(self.args, 'gamma_linear_schedule', False)
-        schedule_mult = get_kgau_gamma_schedule_mult(self.args, epoch) if use_schedule else 1.0
+        schedule_mult = get_kgau_gamma_schedule_mult(self.args)
         space = self._get_space(model)
 
         for term_key, gamma_key in KGAU_UNIFORM_TERMS:
@@ -660,7 +564,7 @@ class BaseKGAULoss(KGELoss):
     def calculate_loss(self, head, relation, tail, model, mode, relation_idx=None):
         query_e = model.query_encoder(head, relation, tail, mode=mode)
         target_e = model.target_encoder(tail, head=head, relation=relation, mode=mode)
-        
+
         # Dynamic dispatch to the specific alignment calculation of the subclass
         align_loss = self.compute_alignment(
             query_e, target_e, relation_idx=relation_idx, model=model
@@ -669,28 +573,16 @@ class BaseKGAULoss(KGELoss):
         uniform_loss_sum, uniform_count, uniform_log = self._compute_uniform_terms(
             head, relation, tail, query_e, target_e, model,
         )
+        uniform_loss = uniform_loss_sum / uniform_count if uniform_count > 0 else uniform_loss_sum
 
-        if uniform_count > 0:
-            loss = align_loss + uniform_loss_sum / uniform_count
-            uniform_loss_val = (uniform_loss_sum / uniform_count).item()
-        else:
-            loss = align_loss
-            uniform_loss_val = 0.0
-
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
+        return self._finalize(
+            align_loss + uniform_loss, model,
+            {
+                **uniform_log,
+                'align_loss': align_loss.item(),
+                'uniform_loss': uniform_loss.item(),
+            },
         )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-
-        log = {
-            **regularization_log,
-            **uniform_log,
-            'align_loss': align_loss.item(),
-            'uniform_loss': uniform_loss_val,
-            'loss': loss.item(),
-        }
-        return loss, log
 
     def __call__(self, positive_score, negative_score, subsampling_weight, model):
         raise NotImplementedError(
@@ -698,47 +590,24 @@ class BaseKGAULoss(KGELoss):
             'use compute_kge_loss with positive_sample and mode.'
         )
 
+
 class KGAULoss(BaseKGAULoss):
     '''L = alignment_loss + Avg(uniformity_loss)_terms + regularization'''
-    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
-        dist = self._pairwise_distance(query_e, target_e, model)
-        return self._compute_alignment_term(dist, relation_idx, model, margin=0.0).mean()
-
-    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
-        uniform_t = getattr(self.args, 'uniform_t', 4)
-        return chunked_pairwise_uniformity(
-            embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
-            space=space,
-        )
 
 
 class KGmAULoss(BaseKGAULoss):
     '''L = margin_alignment_loss + Avg(uniformity_loss)_terms + regularization'''
-    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
-        align_margin = getattr(self.args, 'align_margin', 0.0)
-        dist = self._pairwise_distance(query_e, target_e, model)
-        return self._compute_alignment_term(dist, relation_idx, model, margin=align_margin).mean()
-
-    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
-        uniform_t = getattr(self.args, 'uniform_t', 4)
-        return chunked_pairwise_uniformity(
-            embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
-            space=space,
-        )
+    uses_align_margin = True
 
 
-class KGmAmULoss(BaseKGAULoss):
+class KGmAmULoss(KGmAULoss):
     '''L = margin_alignment_loss + Avg(soft_margin_uniformity)_terms + regularization'''
-    def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
-        align_margin = getattr(self.args, 'align_margin', 0.0)
-        dist = self._pairwise_distance(query_e, target_e, model)
-        return self._compute_alignment_term(dist, relation_idx, model, margin=align_margin).mean()
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
-        uniform_t = getattr(self.args, 'uniform_t', 4)
-        uniform_margin = getattr(self.args, 'uniform_margin', 2.0)
         return chunked_pairwise_margin_uniformity(
-            embeddings, uniform_margin=uniform_margin, uniform_t=uniform_t,
+            embeddings,
+            uniform_margin=getattr(self.args, 'uniform_margin', 2.0),
+            uniform_t=getattr(self.args, 'uniform_t', 4),
             pair_chunk_size=self._pair_chunk_size(),
             space=space,
         )
@@ -761,7 +630,11 @@ class KGAUQSLoss(BaseKGAULoss):
 
         self.qs_gamma = float(getattr(args, 'qs_gamma', 0.5))
         self.qs_sample_ratio = float(getattr(args, 'qs_sample_ratio', 0.1))
+        if not 0.0 < self.qs_sample_ratio <= 1.0:
+            raise ValueError(f'qs_sample_ratio must be in (0, 1], got {self.qs_sample_ratio}')
         self.qs_temp = float(getattr(args, 'qs_temp', 1.0))
+        if self.qs_temp <= 0.0:
+            raise ValueError(f'qs_temp must be > 0, got {self.qs_temp}')
         self.qs_entity_chunk_size = int(getattr(args, 'qs_entity_chunk_size', 4096))
         self.qs_exclude_pos = bool(getattr(args, 'qs_exclude_pos', False))
         self.use_act_in_loss = bool(getattr(args, 'use_act_in_loss', False))
@@ -785,21 +658,11 @@ class KGAUQSLoss(BaseKGAULoss):
             )
         self.qs_use_log_q = bool(getattr(args, 'qs_use_log_q', True))
 
-
-    def _weighted_mean(self, loss, subsampling_weight):
-            if subsampling_weight is None:
-                return loss.mean()
-            return weighted_mean(loss, subsampling_weight, getattr(self.args, 'uni_weight', False))
-            
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         dist = self._pairwise_distance(query_e, target_e, model)
         if self.use_act_in_loss and model is not None:
             dist = model._apply_score_activation(dist, force_act=True)
-        return dist.pow(self.align_power).mean() if self.align_power != 1 else dist.mean()
-
-    def compute_uniformity(self, embeddings, space: MatrixSpace = None):
-        uniform_t = getattr(self.args, 'uniform_t', 4)
-        return chunked_pairwise_uniformity(embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(), space=space)
+        return dist.pow(self.align_power).mean()
 
     def _sample_query_indices(self, batch_size, m, device, positive_sample, model, pos_energy=None):
         if not self.qs_hard_sampling:
@@ -810,7 +673,7 @@ class KGAUQSLoss(BaseKGAULoss):
                 pos_energy = model.compute_energy(positive_sample, mode='single', use_act=self.use_act_in_loss)
         energies_detached = pos_energy.detach().view(-1)
         pick_probs = F.softmax(energies_detached / self.qs_pick_temp, dim=0)
-        
+
         if not torch.isfinite(pick_probs).all():
             return torch.randperm(batch_size, device=device)[:m]
 
@@ -852,93 +715,75 @@ class KGAUQSLoss(BaseKGAULoss):
         log_q = torch.log(q_prob).to(dtype=torch.float32)  # [C], <= 0
         return cand_ids, log_q
 
-    def compute_qs_uniformity(self, positive_sample, model, mode,
-        pos_label_idx=None, pos_energy=None, subsampling_weight=None
-    ):
-        batch_size = positive_sample.size(0)
-        m = max(1, int(round(batch_size * self.qs_sample_ratio)))
-        perm = self._sample_query_indices(
-            batch_size, m, positive_sample.device, positive_sample, model, pos_energy=pos_energy
+    def _qs_scaled_logits(self, sampled_triples, positive_sample, batch_mode, model):
+        '''Return (scaled_logits [M, C], energies [M, C], cand_ids or None for "all entities").'''
+        energy_kwargs = dict(
+            mode=batch_mode, use_act=self.use_act_in_loss, chunk_size=self.qs_entity_chunk_size,
         )
-        sampled_triples = positive_sample[perm]  # [M, 3]
-        batch_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
-
-        use_approx = (self.qs_approx_mode == 'in_batch_random')
-        if use_approx:
+        if self.qs_approx_mode == 'in_batch_random':
             cand_ids, log_q = self._sample_qs_candidates(
                 positive_sample=positive_sample,
                 nentity=model.nentity,
                 num_random=self.qs_num_random_entities,
                 device=positive_sample.device,
             )
-            energies = model.compute_energy_for_entities(
-                sampled_triples,
-                cand_ids,
-                mode=batch_mode,
-                use_act=self.use_act_in_loss,
-                chunk_size=self.qs_entity_chunk_size,
-            )  # [M, C]
-            scaled_logits = -energies / self.qs_temp
+            energies = model.compute_energy_for_entities(sampled_triples, cand_ids, **energy_kwargs)
+            logits = -energies / self.qs_temp
             if log_q is not None:
-                scaled_logits = scaled_logits - log_q.to(dtype=scaled_logits.dtype).unsqueeze(0)
-            cand_size = int(cand_ids.numel())
-        else:
-            cand_ids = None
-            energies = model.compute_energy_all_entities(
-                sampled_triples,
-                mode=batch_mode,
-                use_act=self.use_act_in_loss,
-                chunk_size=self.qs_entity_chunk_size,
-            )  # [M, nentity]
-            scaled_logits = -energies / self.qs_temp
-            cand_size = int(energies.size(1))
+                logits = logits - log_q.to(dtype=logits.dtype).unsqueeze(0)
+            return logits, energies, cand_ids
+
+        energies = model.compute_energy_all_entities(sampled_triples, **energy_kwargs)
+        return -energies / self.qs_temp, energies, None
+
+    @staticmethod
+    def _mask_known_positives(logits, positive_ids, cand_ids=None):
+        '''
+        In-place: set logits of known positive entities to -inf.
+          positive_ids: [M, k] entity ids, padded with -1.
+          cand_ids:     sorted candidate ids (= columns of `logits`), or None if columns are all entities.
+        '''
+        valid = positive_ids >= 0
+        rows = torch.arange(positive_ids.size(0), device=logits.device).unsqueeze(1).expand_as(positive_ids)
+        rows, ents = rows[valid], positive_ids[valid].long()
+        if cand_ids is not None:
+            num_cand = cand_ids.numel()
+            cols = torch.searchsorted(cand_ids, ents)
+            cols_safe = cols.clamp_max(num_cand - 1)
+            hit = (cols < num_cand) & (cand_ids[cols_safe] == ents)
+            rows, ents = rows[hit], cols_safe[hit]
+        logits[rows, ents] = float('-inf')
+        return logits
+
+    def compute_qs_uniformity(self, positive_sample, model, mode,
+        pos_label_idx=None, pos_energy=None, subsampling_weight=None
+    ):
+        batch_size = positive_sample.size(0)
+        m = min(batch_size, max(1, int(round(batch_size * self.qs_sample_ratio))))
+        perm = self._sample_query_indices(
+            batch_size, m, positive_sample.device, positive_sample, model, pos_energy=pos_energy
+        )
+        sampled_triples = positive_sample[perm]  # [M, 3]
+        batch_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
+
+        scaled_logits, energies, cand_ids = self._qs_scaled_logits(
+            sampled_triples, positive_sample, batch_mode, model,
+        )
+        cand_size = scaled_logits.size(1)
 
         if self.qs_exclude_pos:
             scaled_logits = scaled_logits.clone()
             target_col = 0 if batch_mode == 'head-batch' else 2
-
-            if use_approx:
-                if pos_label_idx is not None:
-                    sampled_pos_idx = pos_label_idx[perm]  # [M, max_k], pad bằng -1
-                    valid = sampled_pos_idx >= 0
-                    if valid.any():
-                        row_idx = (
-                            torch.arange(m, device=positive_sample.device)
-                            .unsqueeze(1)
-                            .expand_as(sampled_pos_idx)
-                        )
-                        pos_e = sampled_pos_idx[valid].long()
-                        col = torch.searchsorted(cand_ids, pos_e)
-                        col_safe = col.clamp_max(cand_size - 1)
-                        hit = (col < cand_size) & (cand_ids[col_safe] == pos_e)
-                        scaled_logits[row_idx[valid][hit], col_safe[hit]] = float('-inf')
-                else:
-                    row_idx = torch.arange(m, device=positive_sample.device)
-                    pos_targets = sampled_triples[:, target_col].long()
-                    col = torch.searchsorted(cand_ids, pos_targets)
-                    col_safe = col.clamp_max(cand_size - 1)
-                    hit = (col < cand_size) & (cand_ids[col_safe] == pos_targets)
-                    scaled_logits[row_idx[hit], col_safe[hit]] = float('-inf')
+            if pos_label_idx is not None:
+                positive_ids = pos_label_idx[perm]  # [M, max_k], pad bằng -1
             else:
-                if pos_label_idx is not None:
-                    sampled_pos_idx = pos_label_idx[perm]  # [M, max_k], pad bằng -1
-                    valid = sampled_pos_idx >= 0
-                    if valid.any():
-                        row_idx = (
-                            torch.arange(m, device=positive_sample.device)
-                            .unsqueeze(1)
-                            .expand_as(sampled_pos_idx)
-                        )
-                        scaled_logits[row_idx[valid], sampled_pos_idx[valid]] = float('-inf')
-                else:
-                    row_idx = torch.arange(m, device=positive_sample.device)
-                    pos_targets = sampled_triples[:, target_col]
-                    scaled_logits[row_idx, pos_targets] = float('-inf')
+                positive_ids = sampled_triples[:, target_col].unsqueeze(1)
+            self._mask_known_positives(scaled_logits, positive_ids, cand_ids)
 
             # Phòng ngừa hàng suy biến toàn bộ ứng viên bị mask (-inf -> NaN)
             all_masked = torch.isneginf(scaled_logits).all(dim=-1)
             if all_masked.any():
-                if use_approx:
+                if cand_ids is not None:
                     keep = ~all_masked
                     if not keep.any():
                         return energies.new_zeros(()), cand_size
@@ -951,9 +796,7 @@ class KGAUQSLoss(BaseKGAULoss):
                     )
 
         lse = torch.logsumexp(scaled_logits, dim=-1)  # [M']
-        sampled_weights = (
-            subsampling_weight.view(-1)[perm] if subsampling_weight is not None else None
-        )
+        sampled_weights = subsampling_weight.view(-1)[perm] if subsampling_weight is not None else None
         return self._weighted_mean(self.qs_temp * lse, sampled_weights), cand_size
 
     def calculate_loss(self, head, relation, tail, model, mode,
@@ -963,49 +806,39 @@ class KGAUQSLoss(BaseKGAULoss):
         zero = head.new_zeros(())
         pos_energy = None
 
-        # 1. Alignment Loss bậc p trên năng lượng mô hình E(h, r, t) + subsampling_weight
-        if self.align_weight > 0.0:
-            if positive_sample is not None:
-                pos_energy = model.compute_energy(
-                    positive_sample, mode='single', use_act=self.use_act_in_loss
-                ).view(-1)
-                per_sample_align = (
-                    pos_energy.pow(self.align_power)
-                    if self.align_power != 1
-                    else pos_energy
-                )
-                align_loss = self._weighted_mean(per_sample_align, subsampling_weight)
-            else:
-                query_e = model.query_encoder(head, relation, tail, mode=mode)
-                target_e = model.target_encoder(tail, head=head, relation=relation, mode=mode)
-                align_loss = self.compute_alignment(
-                    query_e, target_e, relation_idx=relation_idx, model=model
-                )
-        else:
-            align_loss = zero
-
-        # 2. KGAU Uniformity (3 gammas q / y / e) - tự bỏ qua nếu gamma == 0
         need_kgau_unif = any(
-            getattr(self.args, gamma_key, 0.0) > 0.0
-            for _, gamma_key in KGAU_UNIFORM_TERMS
+            getattr(self.args, gamma_key, 0.0) > 0.0 for _, gamma_key in KGAU_UNIFORM_TERMS
         )
-        if need_kgau_unif:
+        need_encoders = need_kgau_unif or (self.align_weight > 0.0 and positive_sample is None)
+        query_e = target_e = None
+        if need_encoders:  # encode once, shared by alignment and uniformity
             query_e = model.query_encoder(head, relation, tail, mode=mode)
             target_e = model.target_encoder(tail, head=head, relation=relation, mode=mode)
+
+        # 1. Alignment Loss bậc p trên năng lượng mô hình E(h, r, t) + subsampling_weight
+        if self.align_weight <= 0.0:
+            align_loss = zero
+        elif positive_sample is not None:
+            pos_energy = model.compute_energy(
+                positive_sample, mode='single', use_act=self.use_act_in_loss
+            ).view(-1)
+            align_loss = self._weighted_mean(pos_energy.pow(self.align_power), subsampling_weight)
+        else:
+            align_loss = self.compute_alignment(
+                query_e, target_e, relation_idx=relation_idx, model=model
+            )
+
+        # 2. KGAU Uniformity (3 gammas q / y / e) - tự bỏ qua nếu gamma == 0
+        if need_kgau_unif:
             uniform_loss_sum, _, uniform_log = self._compute_uniform_terms(
                 head, relation, tail, query_e, target_e, model
             )
         else:
-            uniform_loss_sum = zero
-            uniform_log = {}
+            uniform_loss_sum, uniform_log = zero, {}
 
         # 3. Query Sampling Uniformity (Geometry-First Warm-up + In-Batch/Random LSE)
-        use_qs_warmup = getattr(self.args, 'qs_warmup_schedule', False)
-        epoch = getattr(self.args, 'current_epoch', 0)
-        qs_warmup_mult = get_qs_gamma_schedule_mult(self.args, epoch) if use_qs_warmup else 1.0
-        qs_gamma_eff = self.qs_gamma * qs_warmup_mult
-        qs_cand_size = 0
-
+        qs_gamma_eff = self.qs_gamma * get_qs_gamma_schedule_mult(self.args)
+        qs_unif, qs_cand_size = zero, 0
         if qs_gamma_eff > 0.0:
             if positive_sample is None:
                 raise ValueError('KGAUQSLoss requires positive_sample when qs_gamma > 0.')
@@ -1015,33 +848,19 @@ class KGAUQSLoss(BaseKGAULoss):
                 pos_energy=pos_energy,
                 subsampling_weight=subsampling_weight,
             )
-        else:
-            qs_unif = zero
 
-        loss = (
-            self.align_weight * align_loss
-            + uniform_loss_sum
-            + qs_gamma_eff * qs_unif
-        )
+        loss = self.align_weight * align_loss + uniform_loss_sum + qs_gamma_eff * qs_unif
 
-        regularization_term, regularization_log = regularization(
-            model, self.args.regularization_coeff, p=self.args.regularization_p
-        )
-        if regularization_term is not None:
-            loss = loss + regularization_term
-
-        log = {
-            **regularization_log,
+        extra_log = {
             **uniform_log,
             'align_loss': align_loss.item(),
             'uniform_loss': uniform_loss_sum.item(),
             'qs_uniform': qs_unif.item(),
             'qs_cand_size': float(qs_cand_size),
-            'loss': loss.item(),
         }
-        if use_qs_warmup:
-            log['qs_gamma_eff'] = float(qs_gamma_eff)
-        return loss, log
+        if getattr(self.args, 'qs_warmup_schedule', False):
+            extra_log['qs_gamma_eff'] = float(qs_gamma_eff)
+        return self._finalize(loss, model, extra_log)
 
 
 LOSS_REGISTRY = {
@@ -1058,21 +877,22 @@ LOSS_REGISTRY = {
     'kgau_qs': KGAUQSLoss,
 }
 
+
 def get_loss(args):
     loss_name = getattr(args, 'loss', 'sans')
     if loss_name not in LOSS_REGISTRY:
         raise ValueError('Unknown loss: {}'.format(loss_name))
     return LOSS_REGISTRY[loss_name](args)
 
+
 def compute_kge_loss(positive_score, negative_score, subsampling_weight, model, args,
                      positive_sample=None, mode=None, negative_weights=None,
                      scores=None, labels=None):
     loss_name = getattr(args, 'loss', 'sans')
+
     if is_kgau_family_loss(args):
         if positive_sample is None or mode is None:
-            raise ValueError(
-                '{} requires positive_sample and mode'.format(loss_name.upper())
-            )
+            raise ValueError('{} requires positive_sample and mode'.format(loss_name.upper()))
         head = model.entity_embedding[positive_sample[:, 0]]
         relation = model.relation_embedding[positive_sample[:, 1]]
         tail = model.entity_embedding[positive_sample[:, 2]]
@@ -1087,8 +907,7 @@ def compute_kge_loss(positive_score, negative_score, subsampling_weight, model, 
                 subsampling_weight=subsampling_weight,
             )
         return loss_fn.calculate_loss(
-            head, relation, tail, model, mode,
-            relation_idx=positive_sample[:, 1]
+            head, relation, tail, model, mode, relation_idx=positive_sample[:, 1]
         )
 
     loss_fn = get_loss(args)
