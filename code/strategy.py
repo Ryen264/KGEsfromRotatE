@@ -106,19 +106,32 @@ class KGAUStrategy(KGEStrategy):
     def weight_negatives(self, negative_score):
         raise RuntimeError('KGAU strategy does not use negative samples')
 
+    def _should_track_all_positives(self):
+        return (
+            getattr(self.args, 'loss', '') == 'kgau_qs'
+            and bool(getattr(self.args, 'qs_exclude_pos', False))
+        )
+
     def build_train_iterator(self, train_triples, nentity, nrelation):
         batch_size = self.args.batch_size
         num_workers = resolve_num_workers(self.args, num_loaders=2)
+        track_pos = self._should_track_all_positives()
 
         train_dataloader_head = DataLoader(
-            PositiveOnlyTrainDataset(train_triples, nentity, nrelation, 'head-batch'),
+            PositiveOnlyTrainDataset(
+                train_triples, nentity, nrelation, 'head-batch',
+                track_all_positives=track_pos,
+            ),
             batch_size=batch_size,
             shuffle=True,
             num_workers=num_workers,
             collate_fn=PositiveOnlyTrainDataset.collate_fn,
         )
         train_dataloader_tail = DataLoader(
-            PositiveOnlyTrainDataset(train_triples, nentity, nrelation, 'tail-batch'),
+            PositiveOnlyTrainDataset(
+                train_triples, nentity, nrelation, 'tail-batch',
+                track_all_positives=track_pos,
+            ),
             batch_size=batch_size,
             shuffle=True,
             num_workers=num_workers,
@@ -127,11 +140,19 @@ class KGAUStrategy(KGEStrategy):
         return BidirectionalOneShotIterator(train_dataloader_head, train_dataloader_tail)
 
     def prepare_train_batch(self, batch, model):
-        positive_sample, subsampling_weight, mode = batch
+        if len(batch) == 4:
+            positive_sample, label_idx, subsampling_weight, mode = batch
+        else:
+            positive_sample, subsampling_weight, mode = batch
+            label_idx = None
+
         if self.args.cuda:
             positive_sample = positive_sample.cuda()
             subsampling_weight = subsampling_weight.cuda()
-        return None, None, subsampling_weight, positive_sample, mode, None, None, None
+            if label_idx is not None:
+                label_idx = label_idx.cuda()
+
+        return None, None, subsampling_weight, positive_sample, mode, None, None, label_idx
 
 
 class NegSampStrategy(KGEStrategy):
@@ -274,18 +295,14 @@ class BernoulliNS(NegSampStrategy):
         num_workers = resolve_num_workers(self.args, num_loaders=2)
 
         train_dataloader_head = DataLoader(
-            BernoulliTrainDataset(
-                train_triples, nentity, nrelation, neg_size, 'head-batch'
-            ),
+            BernoulliTrainDataset(train_triples, nentity, nrelation, neg_size, 'head-batch'),
             batch_size=batch_size,
             shuffle=True,
             num_workers=num_workers,
             collate_fn=BernoulliTrainDataset.collate_fn,
         )
         train_dataloader_tail = DataLoader(
-            BernoulliTrainDataset(
-                train_triples, nentity, nrelation, neg_size, 'tail-batch'
-            ),
+            BernoulliTrainDataset(train_triples, nentity, nrelation, neg_size, 'tail-batch'),
             batch_size=batch_size,
             shuffle=True,
             num_workers=num_workers,
@@ -501,13 +518,18 @@ class KvsAll(AllNegStrategy):
 class PositiveOnlyTrainDataset(Dataset):
     '''Positive triples only (no negative entity ids). Used by KGAUStrategy.'''
 
-    def __init__(self, triples, nentity, nrelation, mode):
+    def __init__(self, triples, nentity, nrelation, mode, track_all_positives=False):
         self.len = len(triples)
         self.triples = triples
         self.nentity = nentity
         self.nrelation = nrelation
         self.mode = mode
         self.count = TrainDataset.count_frequency(triples)
+        self.track_all_positives = bool(track_all_positives)
+        if self.track_all_positives:
+            self.true_head, self.true_tail = TrainDataset.get_true_head_and_tail(triples)
+        else:
+            self.true_head, self.true_tail = None, None
 
     def __len__(self):
         return self.len
@@ -517,8 +539,23 @@ class PositiveOnlyTrainDataset(Dataset):
         head, relation, tail = positive_sample
         subsampling_weight = self.count[(head, relation)] + self.count[(tail, -relation - 1)]
         subsampling_weight = torch.sqrt(1 / torch.Tensor([subsampling_weight]))
+
+        if not self.track_all_positives:
+            return (
+                torch.LongTensor(positive_sample),
+                subsampling_weight,
+                self.mode,
+            )
+
+        if self.mode == 'tail-batch':
+            ents = self.true_tail[(head, relation)]
+        else:
+            ents = self.true_head[(relation, tail)]
+        pos_ids = torch.tensor([int(e) for e in ents], dtype=torch.long)
+
         return (
             torch.LongTensor(positive_sample),
+            pos_ids,
             subsampling_weight,
             self.mode,
         )
@@ -526,9 +563,21 @@ class PositiveOnlyTrainDataset(Dataset):
     @staticmethod
     def collate_fn(data):
         positive_sample = torch.stack([_[0] for _ in data], dim=0)
-        subsample_weight = torch.cat([_[1] for _ in data], dim=0)
-        mode = data[0][2]
-        return positive_sample, subsample_weight, mode
+        if len(data[0]) == 3:
+            subsample_weight = torch.cat([_[1] for _ in data], dim=0)
+            mode = data[0][2]
+            return positive_sample, subsample_weight, mode
+
+        pos_lists = [_[1] for _ in data]
+        max_k = max((int(x.numel()) for x in pos_lists), default=0)
+        # Pad bằng -1 để KGAUQSLoss chỉ mask các entity ID hợp lệ (>= 0)
+        label_idx = torch.full((len(data), max(max_k, 1)), -1, dtype=torch.long)
+        for i, ids in enumerate(pos_lists):
+            if ids.numel() > 0:
+                label_idx[i, : ids.numel()] = ids
+        subsample_weight = torch.cat([_[2] for _ in data], dim=0)
+        mode = data[0][3]
+        return positive_sample, label_idx, subsample_weight, mode
 
 
 class BernoulliTrainDataset(Dataset):

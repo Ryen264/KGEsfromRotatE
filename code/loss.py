@@ -12,11 +12,20 @@ Includes:
 8. KGAU family losses (KGAU, KGMau, KGMamu)
 """
 
+import math
+
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .space import MatrixSpace, build_space
+
+
+# Cache module-level vì get_loss(args) khởi tạo KGAUQSLoss mới ở mỗi step
+# và save_model() dùng json.dump(vars(args)) nên không lưu tensor vào args.
+_QS_ENTITY_LOG1M_P_SINGLE = None  # float64 [nentity]
+_QS_ENTITY_NENTITY = None
 
 
 def regularization(model, coeff, p):
@@ -478,6 +487,56 @@ def update_kgau_gamma_schedule(args):
     return args.au_schedule_mult
 
 
+def get_qs_gamma_schedule_mult(args, epoch=None):
+    '''
+    Geometry-First Warm-up multiplier cho qs_gamma (độc lập với gamma_linear_schedule).
+    Tăng tuyến tính từ qs_warmup_start_mult -> 1.0 trong qs_warmup_epochs,
+    bắt đầu sau qs_warmup_start_epoch (epoch 1-indexed khớp main.py).
+    '''
+    if not getattr(args, 'qs_warmup_schedule', False):
+        return 1.0
+    if epoch is None:
+        epoch = getattr(args, 'current_epoch', 0)
+    start_epoch = getattr(args, 'qs_warmup_start_epoch', 0)
+    span = getattr(args, 'qs_warmup_epochs', 0) or getattr(args, 'epochs', 1)
+    if span <= 0:
+        return 1.0
+    progress = float(epoch - start_epoch) / float(span)
+    progress = max(0.0, min(1.0, progress))
+    start_mult = max(0.0, min(1.0, float(getattr(args, 'qs_warmup_start_mult', 0.0))))
+    return start_mult + progress * (1.0 - start_mult)
+
+
+def update_qs_gamma_schedule(args):
+    args.qs_schedule_mult = get_qs_gamma_schedule_mult(args)
+    return args.qs_schedule_mult
+
+
+def set_qs_entity_stats(train_triples, nentity: int):
+    '''
+    Tính sẵn log(1 - c(e)/|T|) (float64) từ train_triples để hiệu chỉnh log-Q bias.
+    Không đếm đúp self-loop (h == t) vì rút 1 triple chỉ đưa thực thể đó vào batch 1 lần.
+    '''
+    global _QS_ENTITY_LOG1M_P_SINGLE, _QS_ENTITY_NENTITY
+    counts = np.zeros(nentity, dtype=np.int64)
+    num_triples = 0
+    for h, _, t in train_triples:
+        h_i, t_i = int(h), int(t)
+        counts[h_i] += 1
+        if t_i != h_i:
+            counts[t_i] += 1
+        num_triples += 1
+
+    if num_triples > 0:
+        p_single = np.clip(counts.astype(np.float64) / float(num_triples), 0.0, 1.0 - 1e-12)
+        log1m_p = np.log1p(-p_single)
+    else:
+        log1m_p = np.zeros(nentity, dtype=np.float64)
+
+    _QS_ENTITY_LOG1M_P_SINGLE = torch.from_numpy(log1m_p)
+    _QS_ENTITY_NENTITY = int(nentity)
+
+
 def build_training_optimizer(model, args):
     lr = args.learning_rate
     opt_name = getattr(args, 'optimizer', 'Adam').lower()
@@ -707,6 +766,31 @@ class KGAUQSLoss(BaseKGAULoss):
         self.qs_exclude_pos = bool(getattr(args, 'qs_exclude_pos', False))
         self.use_act_in_loss = bool(getattr(args, 'use_act_in_loss', False))
 
+        # Cải tiến: Hard-Query Sampling theo phân phối p_i ~ exp(E_i / qs_pick_temp)
+        self.qs_hard_sampling = bool(getattr(args, 'qs_hard_sampling', False))
+        self.qs_pick_temp = float(getattr(args, 'qs_pick_temp', 1.0))
+        if self.qs_hard_sampling and self.qs_pick_temp <= 0.0:
+            raise ValueError(f'qs_pick_temp must be > 0, got {self.qs_pick_temp}')
+
+        # Cải tiến: Xấp xỉ LogSumExp bằng In-Batch + Random Entities (kèm log-Q bias)
+        self.qs_approx_mode = getattr(args, 'qs_approx_mode', 'full')
+        if self.qs_approx_mode not in ('full', 'in_batch_random'):
+            raise ValueError(
+                f"qs_approx_mode must be 'full' or 'in_batch_random', got {self.qs_approx_mode}"
+            )
+        self.qs_num_random_entities = int(getattr(args, 'qs_num_random_entities', 512))
+        if self.qs_num_random_entities < 0:
+            raise ValueError(
+                f'qs_num_random_entities must be >= 0, got {self.qs_num_random_entities}'
+            )
+        self.qs_use_log_q = bool(getattr(args, 'qs_use_log_q', True))
+
+
+    def _weighted_mean(self, loss, subsampling_weight):
+            if subsampling_weight is None:
+                return loss.mean()
+            return weighted_mean(loss, subsampling_weight, getattr(self.args, 'uni_weight', False))
+            
     def compute_alignment(self, query_e, target_e, relation_idx=None, model=None):
         dist = self._pairwise_distance(query_e, target_e, model)
         if self.use_act_in_loss and model is not None:
@@ -715,56 +799,188 @@ class KGAUQSLoss(BaseKGAULoss):
 
     def compute_uniformity(self, embeddings, space: MatrixSpace = None):
         uniform_t = getattr(self.args, 'uniform_t', 4)
-        return chunked_pairwise_uniformity(
-            embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(),
-            space=space,
-        )
+        return chunked_pairwise_uniformity(embeddings, uniform_t=uniform_t, pair_chunk_size=self._pair_chunk_size(), space=space)
 
-    def compute_qs_uniformity(self, positive_sample, model, mode):
+    def _sample_query_indices(self, batch_size, m, device, positive_sample, model, pos_energy=None):
+        if not self.qs_hard_sampling:
+            return torch.randperm(batch_size, device=device)[:m]
+
+        if pos_energy is None:
+            with torch.no_grad():
+                pos_energy = model.compute_energy(positive_sample, mode='single', use_act=self.use_act_in_loss)
+        energies_detached = pos_energy.detach().view(-1)
+        pick_probs = F.softmax(energies_detached / self.qs_pick_temp, dim=0)
+        
+        if not torch.isfinite(pick_probs).all():
+            return torch.randperm(batch_size, device=device)[:m]
+
+        # Trộn epsilon đều cực nhỏ để tránh underflow khiến multinomial(..., replacement=False) báo lỗi
+        pick_probs = (1.0 - 1e-6) * pick_probs + (1e-6 / batch_size)
+        return torch.multinomial(pick_probs, num_samples=m, replacement=False)
+
+    def _sample_qs_candidates(self, positive_sample, nentity, num_random, device):
+        '''
+        Ghép thực thể duy nhất trong mini-batch (E_B) với K thực thể rút đều từ E,
+        khử trùng + sort tăng dần để phục vụ torch.searchsorted cho MPM, kèm log Q(e').
+        '''
+        global _QS_ENTITY_LOG1M_P_SINGLE
+        in_batch_ids = torch.cat([positive_sample[:, 0], positive_sample[:, 2]], dim=0)
+        if num_random > 0:
+            rand_ids = torch.randint(0, nentity, (num_random,), device=device, dtype=torch.long)
+            cand_ids = torch.unique(torch.cat([in_batch_ids, rand_ids], dim=0), sorted=True)
+        else:
+            cand_ids = torch.unique(in_batch_ids, sorted=True)
+
+        if not self.qs_use_log_q:
+            return cand_ids, None
+
+        if _QS_ENTITY_LOG1M_P_SINGLE is None or _QS_ENTITY_NENTITY != int(nentity):
+            raise RuntimeError(
+                "qs_approx_mode='in_batch_random' với qs_use_log_q=True cần gọi "
+                "set_qs_entity_stats(train_triples, nentity) trước khi train."
+            )
+        if _QS_ENTITY_LOG1M_P_SINGLE.device != device:
+            _QS_ENTITY_LOG1M_P_SINGLE = _QS_ENTITY_LOG1M_P_SINGLE.to(device)
+
+        eff_b = max(int(positive_sample.size(0)) - 1, 1)
+        p_b = -torch.expm1(eff_b * _QS_ENTITY_LOG1M_P_SINGLE[cand_ids])  # float64 [C]
+        if num_random > 0:
+            p_r = 1.0 if nentity <= 1 else -math.expm1(num_random * math.log1p(-1.0 / float(nentity)))
+        else:
+            p_r = 0.0
+        q_prob = (p_b + p_r - p_b * p_r).clamp_min(1e-12)
+        log_q = torch.log(q_prob).to(dtype=torch.float32)  # [C], <= 0
+        return cand_ids, log_q
+
+    def compute_qs_uniformity(self, positive_sample, model, mode,
+        pos_label_idx=None, pos_energy=None, subsampling_weight=None
+    ):
         batch_size = positive_sample.size(0)
         m = max(1, int(round(batch_size * self.qs_sample_ratio)))
-        perm = torch.randperm(batch_size, device=positive_sample.device)[:m]
+        perm = self._sample_query_indices(
+            batch_size, m, positive_sample.device, positive_sample, model, pos_energy=pos_energy
+        )
         sampled_triples = positive_sample[perm]  # [M, 3]
-
         batch_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
-        all_energies = model.compute_energy_all_entities(
-            sampled_triples,
-            mode=batch_mode,
-            use_act=self.use_act_in_loss,
-            chunk_size=self.qs_entity_chunk_size,
-        )  # [M, nentity]
 
-        # Điểm tương đồng s(h, r, e') = -E(h, r, e')
-        scaled_logits = -all_energies / self.qs_temp
+        use_approx = (self.qs_approx_mode == 'in_batch_random')
+        if use_approx:
+            cand_ids, log_q = self._sample_qs_candidates(
+                positive_sample=positive_sample,
+                nentity=model.nentity,
+                num_random=self.qs_num_random_entities,
+                device=positive_sample.device,
+            )
+            energies = model.compute_energy_for_entities(
+                sampled_triples,
+                cand_ids,
+                mode=batch_mode,
+                use_act=self.use_act_in_loss,
+                chunk_size=self.qs_entity_chunk_size,
+            )  # [M, C]
+            scaled_logits = -energies / self.qs_temp
+            if log_q is not None:
+                scaled_logits = scaled_logits - log_q.to(dtype=scaled_logits.dtype).unsqueeze(0)
+            cand_size = int(cand_ids.numel())
+        else:
+            cand_ids = None
+            energies = model.compute_energy_all_entities(
+                sampled_triples,
+                mode=batch_mode,
+                use_act=self.use_act_in_loss,
+                chunk_size=self.qs_entity_chunk_size,
+            )  # [M, nentity]
+            scaled_logits = -energies / self.qs_temp
+            cand_size = int(energies.size(1))
 
         if self.qs_exclude_pos:
-            row_idx = torch.arange(m, device=positive_sample.device)
-            target_col = 0 if batch_mode == 'head-batch' else 2
-            pos_targets = sampled_triples[:, target_col]
             scaled_logits = scaled_logits.clone()
-            scaled_logits[row_idx, pos_targets] = float('-inf')
+            target_col = 0 if batch_mode == 'head-batch' else 2
 
-        lse = torch.logsumexp(scaled_logits, dim=-1)  # [M]
-        return (self.qs_temp * lse).mean()
+            if use_approx:
+                if pos_label_idx is not None:
+                    sampled_pos_idx = pos_label_idx[perm]  # [M, max_k], pad bằng -1
+                    valid = sampled_pos_idx >= 0
+                    if valid.any():
+                        row_idx = (
+                            torch.arange(m, device=positive_sample.device)
+                            .unsqueeze(1)
+                            .expand_as(sampled_pos_idx)
+                        )
+                        pos_e = sampled_pos_idx[valid].long()
+                        col = torch.searchsorted(cand_ids, pos_e)
+                        col_safe = col.clamp_max(cand_size - 1)
+                        hit = (col < cand_size) & (cand_ids[col_safe] == pos_e)
+                        scaled_logits[row_idx[valid][hit], col_safe[hit]] = float('-inf')
+                else:
+                    row_idx = torch.arange(m, device=positive_sample.device)
+                    pos_targets = sampled_triples[:, target_col].long()
+                    col = torch.searchsorted(cand_ids, pos_targets)
+                    col_safe = col.clamp_max(cand_size - 1)
+                    hit = (col < cand_size) & (cand_ids[col_safe] == pos_targets)
+                    scaled_logits[row_idx[hit], col_safe[hit]] = float('-inf')
+            else:
+                if pos_label_idx is not None:
+                    sampled_pos_idx = pos_label_idx[perm]  # [M, max_k], pad bằng -1
+                    valid = sampled_pos_idx >= 0
+                    if valid.any():
+                        row_idx = (
+                            torch.arange(m, device=positive_sample.device)
+                            .unsqueeze(1)
+                            .expand_as(sampled_pos_idx)
+                        )
+                        scaled_logits[row_idx[valid], sampled_pos_idx[valid]] = float('-inf')
+                else:
+                    row_idx = torch.arange(m, device=positive_sample.device)
+                    pos_targets = sampled_triples[:, target_col]
+                    scaled_logits[row_idx, pos_targets] = float('-inf')
 
-    def calculate_loss(self, head, relation, tail, model, mode, relation_idx=None, positive_sample=None):
+            # Phòng ngừa hàng suy biến toàn bộ ứng viên bị mask (-inf -> NaN)
+            all_masked = torch.isneginf(scaled_logits).all(dim=-1)
+            if all_masked.any():
+                if use_approx:
+                    keep = ~all_masked
+                    if not keep.any():
+                        return energies.new_zeros(()), cand_size
+                    scaled_logits = scaled_logits[keep]
+                    perm = perm[keep]
+                else:
+                    pos_targets = sampled_triples[all_masked, target_col]
+                    scaled_logits[all_masked, pos_targets] = (
+                        -energies[all_masked, pos_targets] / self.qs_temp
+                    )
+
+        lse = torch.logsumexp(scaled_logits, dim=-1)  # [M']
+        sampled_weights = (
+            subsampling_weight.view(-1)[perm] if subsampling_weight is not None else None
+        )
+        return self._weighted_mean(self.qs_temp * lse, sampled_weights), cand_size
+
+    def calculate_loss(self, head, relation, tail, model, mode,
+        relation_idx=None, positive_sample=None, pos_label_idx=None,
+        subsampling_weight=None,
+    ):
         zero = head.new_zeros(())
+        pos_energy = None
 
-        # 1. Alignment Loss bậc p trên năng lượng mô hình E(h, r, t)
+        # 1. Alignment Loss bậc p trên năng lượng mô hình E(h, r, t) + subsampling_weight
         if self.align_weight > 0.0:
             if positive_sample is not None:
                 pos_energy = model.compute_energy(
                     positive_sample, mode='single', use_act=self.use_act_in_loss
-                )
-                align_loss = (
-                    pos_energy.pow(self.align_power).mean()
+                ).view(-1)
+                per_sample_align = (
+                    pos_energy.pow(self.align_power)
                     if self.align_power != 1
-                    else pos_energy.mean()
+                    else pos_energy
                 )
+                align_loss = self._weighted_mean(per_sample_align, subsampling_weight)
             else:
                 query_e = model.query_encoder(head, relation, tail, mode=mode)
                 target_e = model.target_encoder(tail, head=head, relation=relation, mode=mode)
-                align_loss = self.compute_alignment(query_e, target_e, relation_idx=relation_idx, model=model)
+                align_loss = self.compute_alignment(
+                    query_e, target_e, relation_idx=relation_idx, model=model
+                )
         else:
             align_loss = zero
 
@@ -783,18 +999,29 @@ class KGAUQSLoss(BaseKGAULoss):
             uniform_loss_sum = zero
             uniform_log = {}
 
-        # 3. Query Sampling Uniformity
-        if self.qs_gamma > 0.0:
+        # 3. Query Sampling Uniformity (Geometry-First Warm-up + In-Batch/Random LSE)
+        use_qs_warmup = getattr(self.args, 'qs_warmup_schedule', False)
+        epoch = getattr(self.args, 'current_epoch', 0)
+        qs_warmup_mult = get_qs_gamma_schedule_mult(self.args, epoch) if use_qs_warmup else 1.0
+        qs_gamma_eff = self.qs_gamma * qs_warmup_mult
+        qs_cand_size = 0
+
+        if qs_gamma_eff > 0.0:
             if positive_sample is None:
                 raise ValueError('KGAUQSLoss requires positive_sample when qs_gamma > 0.')
-            qs_unif = self.compute_qs_uniformity(positive_sample, model, mode)
+            qs_unif, qs_cand_size = self.compute_qs_uniformity(
+                positive_sample, model, mode,
+                pos_label_idx=pos_label_idx,
+                pos_energy=pos_energy,
+                subsampling_weight=subsampling_weight,
+            )
         else:
             qs_unif = zero
 
         loss = (
             self.align_weight * align_loss
             + uniform_loss_sum
-            + self.qs_gamma * qs_unif
+            + qs_gamma_eff * qs_unif
         )
 
         regularization_term, regularization_log = regularization(
@@ -809,8 +1036,11 @@ class KGAUQSLoss(BaseKGAULoss):
             'align_loss': align_loss.item(),
             'uniform_loss': uniform_loss_sum.item(),
             'qs_uniform': qs_unif.item(),
+            'qs_cand_size': float(qs_cand_size),
             'loss': loss.item(),
         }
+        if use_qs_warmup:
+            log['qs_gamma_eff'] = float(qs_gamma_eff)
         return loss, log
 
 
@@ -847,15 +1077,20 @@ def compute_kge_loss(positive_score, negative_score, subsampling_weight, model, 
         relation = model.relation_embedding[positive_sample[:, 1]]
         tail = model.entity_embedding[positive_sample[:, 2]]
         loss_fn = get_loss(args)
+
         if loss_name == 'kgau_qs':
             return loss_fn.calculate_loss(
                 head, relation, tail, model, mode,
                 relation_idx=positive_sample[:, 1],
                 positive_sample=positive_sample,
+                pos_label_idx=labels,
+                subsampling_weight=subsampling_weight,
             )
         return loss_fn.calculate_loss(
-            head, relation, tail, model, mode, relation_idx=positive_sample[:, 1]
+            head, relation, tail, model, mode,
+            relation_idx=positive_sample[:, 1]
         )
+
     loss_fn = get_loss(args)
     if loss_name == 'sans':
         return loss_fn(

@@ -2,10 +2,8 @@
 # Danh sách các file config chạy tuần tự (dùng # để tạm bỏ qua config chưa muốn chạy)
 CONFIGS=(
     #"configs/ComplEx128_WN18RR_kgau_100e.json"
-    "configs/MuRP128_FB15k237_kgau_200e.json"
-    "configs/MuRP128_FB15k237_kgau_qs_200e.json"
-    "configs/MuRP128_WN18RR_kgau_200e.json"
     "configs/MuRP128_WN18RR_kgau_qs_200e.json"
+    "configs/MuRP128_FB15k237_kgau_qs_200e.json"
 )
 
 main() {

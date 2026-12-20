@@ -21,6 +21,7 @@ Includes:
 10. AttH
 """
 
+import math
 import logging
 import random
 from types import SimpleNamespace
@@ -28,7 +29,6 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -55,6 +55,8 @@ except ImportError:  # pragma: no cover
     tl = None
     _TRITON_AVAILABLE = False
 
+_MARGIN_MODELS = ('TransE', 'RotatE', 'pRotatE', 'TransERR')  # energy = gamma - score
+_BIAS_MODELS = ('MuRE', 'MuRP', 'AttH')                       # energy = -score (có bias thực thể)
 
 def resolve_score_mode(args):
     '''
@@ -75,19 +77,29 @@ def resolve_score_mode(args):
 
 
 # =============================================================================
-# Base class
+# Base classes
 # =============================================================================
 
 class KGEBase(object):
     '''
     Common interface for a KGE score function backed by MatrixSpace.
 
-    `score(head, relation, tail, mode)` is decomposed into `query_encoder`
-    and `target_encoder` so KGAU-family losses can reuse query and target
-    embeddings directly without recomputing.
+    `score(head, relation, tail, mode)` is decomposed into `query_encoder`,
+    `target_encoder` and `pair_score`, so KGAU-family losses can reuse query and
+    target embeddings directly without recomputing.
+
+    Quy ước: với mọi model, d(query, target) phải CHO CÙNG GIÁ TRỊ cho 'tail-batch'
+    và 'head-batch' của cùng một bộ ba (h, r, t); nếu phép nghịch đảo không chính xác
+    (R diagonal, Möbius...) thì hoán đổi vai trò query/target thay vì đảo ngược quan hệ.
     '''
-    def __init__(self, space: MatrixSpace = None, norm_p=None, **kwargs):
-        self.space = space if space is not None else MatrixSpace(block_size=1, curvature=0.0)
+    SCORE_MODES = ('distance', 'cosine')
+    DEFAULT_SPACE = dict(block_size=1, curvature=0.0)
+
+    def __init__(self, score_mode='distance', space: MatrixSpace = None, norm_p=None, **kwargs):
+        if score_mode not in self.SCORE_MODES:
+            raise ValueError('score_mode must be one of {}, got {}'.format(self.SCORE_MODES, score_mode))
+        self.score_mode = score_mode
+        self.space = space if space is not None else MatrixSpace(**self.DEFAULT_SPACE)
         self.space_kwargs = {'p': norm_p} if norm_p is not None else {}
 
     @property
@@ -100,6 +112,12 @@ class KGEBase(object):
         '''Split a [..., 2*d] embedding into its (real, imaginary) halves.'''
         return torch.chunk(x, 2, dim=-1)
 
+    def _multiply_query(self, head, tail, rel, mode):
+        '''Multiplicative query: h (x) r (tail-batch) or t (x) conj(r) (head-batch).'''
+        if mode == 'head-batch':
+            return self.space.multiply(tail, rel, conjugate_b=True)
+        return self.space.multiply(head, rel, conjugate_b=False)
+
     def _kgau_manifold_score(self, query, target):
         '''
         Negative first-order manifold geodesic distance -d_kappa(Pi(q), Pi(t)).
@@ -109,26 +127,59 @@ class KGEBase(object):
         t_m = self.space.project_manifold(target)
         return -self.space.geodesic_distance(q_m, t_m)
 
-    def score(self, head, relation, tail, mode):
-        raise NotImplementedError
-
+    # ---- encoders / scoring ----------------------------------------------------
     def query_encoder(self, head, relation, tail, mode):
         raise NotImplementedError
 
     def target_encoder(self, head, relation, tail, mode):
-        raise NotImplementedError
+        return head if mode == 'head-batch' else tail
+
+    def pair_score(self, query, target, head_bias=0.0, tail_bias=0.0):
+        '''
+        Distance family (mặc định):
+          cosine  : -d_geo(Pi(q), Pi(t))
+          distance: gamma - d(q, t)  (model có `margin_gamma`)  hoặc  -d(q, t)  (MuRE/MuRP/AttH)
+        cộng thêm bias thực thể nếu có.
+        '''
+        if self.score_mode == 'cosine':
+            score = self._kgau_manifold_score(query, target)
+        else:
+            score = -self.space.distance(query, target, **self.space_kwargs)
+            gamma = getattr(self, 'margin_gamma', None)
+            if gamma is not None:
+                score = score + gamma
+        return score + head_bias + tail_bias
+
+    def score(self, head, relation, tail, mode='tail-batch', *, head_bias=0.0, tail_bias=0.0):
+        query = self.query_encoder(head, relation, tail, mode)
+        target = self.target_encoder(head, relation, tail, mode)
+        return self.pair_score(query, target, head_bias, tail_bias)
 
     def score_query_entities(self, query, entity_embedding):
         '''
         Fast [B, D] x [E, D] -> [B, E] all-entity scoring without [B, E, D]
         expansion when running in KGAU ('cosine') mode across any MatrixSpace.
         '''
-        if getattr(self, 'score_mode', 'distance') == 'cosine':
+        if self.score_mode == 'cosine':
             q_m = self.space.project_manifold(query)
             e_m = self.space.project_manifold(entity_embedding)
             sqdist = self.space.pairwise_sqdist(q_m, e_m)
             return -torch.sqrt(sqdist.clamp_min(1e-12))
         raise NotImplementedError
+
+
+class _InnerProductKGE(KGEBase):
+    '''Semantic-matching models: score = <query, target> (DistMult, ComplEx, QuatE).'''
+
+    def pair_score(self, query, target, head_bias=0.0, tail_bias=0.0):
+        if self.score_mode == 'cosine':
+            return self._kgau_manifold_score(query, target)
+        return self.space.inner_product(query, target)
+
+    def score_query_entities(self, query, entity_embedding):
+        if self.score_mode == 'distance' and self.space.is_flat:
+            return query @ entity_embedding.transpose(0, 1)
+        return super().score_query_entities(query, entity_embedding)
 
 
 # =============================================================================
@@ -141,130 +192,78 @@ class TransE(KGEBase):
     Uses MatrixSpace gyrovector addition (reduces to + / - when kappa = 0).
     '''
 
-    def __init__(self, margin_gamma, embedding_range=None, score_mode='distance', space=None, norm_p=None, **kwargs):
-        super().__init__(space=space, norm_p=norm_p)
+    def __init__(self, margin_gamma, **kwargs):
+        super().__init__(**kwargs)
         self.margin_gamma = margin_gamma
-        self.score_mode = score_mode
 
     def query_encoder(self, head, relation, tail, mode):
         if mode == 'head-batch':
             return self.space.mobius_add(tail, -relation)
         return self.space.mobius_add(head, relation)
 
-    def target_encoder(self, head, relation, tail, mode):
-        return head if mode == 'head-batch' else tail
-
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target)
-        return self.margin_gamma.item() - self.space.distance(query, target, **self.space_kwargs)
-
     def score_query_entities(self, query, entity_embedding):
         if self.score_mode == 'cosine':
             return super().score_query_entities(query, entity_embedding)
         if self.space.is_flat:
             p = self.space_kwargs.get('p', 1 if self.space.dist_mode == 'l1' else 2)
-            return self.margin_gamma.item() - torch.cdist(query, entity_embedding, p=p)
+            return self.margin_gamma - torch.cdist(query, entity_embedding, p=p)
         sqdist = self.space.pairwise_sqdist(self.space.normalize(query), self.space.normalize(entity_embedding))
-        return self.margin_gamma.item() - torch.sqrt(sqdist.clamp_min(1e-12))
+        return self.margin_gamma - torch.sqrt(sqdist.clamp_min(1e-12))
 
 
 # =============================================================================
 # DistMult
 # =============================================================================
 
-class DistMult(KGEBase):
+class DistMult(_InnerProductKGE):
     '''
     DistMult: Semantic matching model via algebraic block-matrix product.
     Reduces to Hadamard product for block_size=1 and generalizes to C/H blocks.
     '''
 
-    def __init__(self, score_mode='distance', space=None, norm_p=None, **kwargs):
-        super().__init__(space=space, norm_p=norm_p)
-        self.score_mode = score_mode
-
     def query_encoder(self, head, relation, tail, mode):
-        if mode == 'head-batch':
-            return self.space.multiply(tail, relation)
-        return self.space.multiply(head, relation)
-
-    def target_encoder(self, head, relation, tail, mode):
-        return head if mode == 'head-batch' else tail
-
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target)
-        return self.space.inner_product(query, target)
+        return self.space.multiply(tail if mode == 'head-batch' else head, relation)
 
 
 # =============================================================================
-# MuRE (from MuRP: Multi-Relational Projection for Knowledge Graph Completion)
+# MuRE
 # =============================================================================
 
 class MuRE(KGEBase):
     '''
-    MuRE: Multi-Relational Euclidean (and flat MatrixSpace) model.
-    '''
+    MuRE (Balazevic et al., 2019):  phi(h, r, t) = -d(R_r h, t + r_r)^2 + b_h + b_t,
+    R_r diagonal.  relation = [R_r | r_r].  `space` phải dùng khoảng cách Euclid BÌNH PHƯƠNG.
 
-    def __init__(self, score_mode='distance', space=None, norm_p=None, **kwargs):
-        super().__init__(space=space, norm_p=norm_p)
-        self.score_mode = score_mode
+    R_r không đẳng cự nên head-batch KHÔNG thể dùng nghịch đảo (t + r) / R_r
+    (khoảng cách đó != d(R_r h, t + r_r)). Thay vào đó hoán đổi vai trò query/target:
+      tail-batch: query = R h - r , target = t
+      head-batch: query = t + r   , target = R h
+    => |query - target| giống hệt nhau ở cả hai chiều và không cần chia cho R.
+    '''
 
     def query_encoder(self, head, relation, tail, mode):
         Ru, rv = torch.chunk(relation, 2, dim=-1)
         if mode == 'head-batch':
-            Ru_safe = torch.where(
-                Ru.abs() < 1e-5,
-                torch.where(Ru >= 0, torch.full_like(Ru, 1e-5), torch.full_like(Ru, -1e-5)),
-                Ru,
-            )
-            return self.space.mobius_add(tail, rv) / Ru_safe
+            return self.space.mobius_add(tail, rv)
         return self.space.mobius_add(head * Ru, -rv)
 
     def target_encoder(self, head, relation, tail, mode):
-        return head if mode == 'head-batch' else tail
-
-    def score(self, head, relation, tail, head_bias=0.0, tail_bias=0.0, mode='tail-batch'):
-        if isinstance(head_bias, str):
-            mode = head_bias
-            head_bias = 0.0
-            tail_bias = 0.0
-
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target) + head_bias + tail_bias
-
-        dist = self.space.distance(query, target, **self.space_kwargs)
-        return -dist + head_bias + tail_bias
+        if mode == 'head-batch':
+            Ru, _ = torch.chunk(relation, 2, dim=-1)
+            return head * Ru
+        return tail
 
 
 # =============================================================================
 # ComplEx
 # =============================================================================
 
-class ComplEx(KGEBase):
-    '''
-    ComplEx: Complex Embeddings via block-matrix multiplication (block_size=2).
-    '''
-
-    def __init__(self, score_mode='distance', space=None, norm_p=None, **kwargs):
-        if space is None:
-            space = MatrixSpace(block_size=2, curvature=0.0, norm_mode='block', dist_mode='l1')
-        super().__init__(space=space, norm_p=norm_p)
-        self.score_mode = score_mode
+class ComplEx(_InnerProductKGE):
+    '''ComplEx: Complex Embeddings via block-matrix multiplication (block_size=2).'''
+    DEFAULT_SPACE = dict(block_size=2, curvature=0.0, norm_mode='block', dist_mode='l1')
 
     def query_encoder(self, head, relation, tail, mode):
-        if mode == 'head-batch':
-            return self.space.multiply(tail, relation, conjugate_b=True)
-        return self.space.multiply(head, relation, conjugate_b=False)
+        return self._multiply_query(head, tail, relation, mode)
 
     def target_encoder(self, head, relation, tail, mode):
         return head if mode == 'head-batch' else tail
@@ -683,40 +682,20 @@ class RotatE(KGEBase):
     '''
     RotatE: Knowledge Graph Embedding by Relational Rotation in MatrixSpace (block_size=2).
     '''
-    SCORE_MODES = ('distance', 'cosine')
+    DEFAULT_SPACE = dict(block_size=2, curvature=0.0, norm_mode='block', dist_mode='l1')
 
-    def __init__(self, embedding_range, margin_gamma, score_mode='distance', space=None, norm_p=None, **kwargs):
-        if space is None:
-            space = MatrixSpace(block_size=2, curvature=0.0, norm_mode='block', dist_mode='l1')
-        super().__init__(space=space, norm_p=norm_p)
-        if score_mode not in self.SCORE_MODES:
-            raise ValueError('RotatE score_mode must be one of {}, got {}'.format(self.SCORE_MODES, score_mode))
+    def __init__(self, embedding_range, margin_gamma, **kwargs):
+        super().__init__(**kwargs)
         self.embedding_range = embedding_range
         self.margin_gamma = margin_gamma
-        self.score_mode = score_mode
-        self.pi = 3.14159265358979323846
 
     def _relation_unit(self, relation):
         # Map relation phases in [-pi, pi] to [cos(theta), sin(theta)] of shape [..., 2*dim]
-        phase_relation = relation / (self.embedding_range.item() / self.pi)
-        return torch.cat([torch.cos(phase_relation), torch.sin(phase_relation)], dim=-1)
+        phase = relation * (math.pi / self.embedding_range)
+        return torch.cat([torch.cos(phase), torch.sin(phase)], dim=-1)
 
     def query_encoder(self, head, relation, tail, mode):
-        rel_unit = self._relation_unit(relation)
-        if mode == 'head-batch':
-            return self.space.multiply(tail, rel_unit, conjugate_b=True)
-        return self.space.multiply(head, rel_unit, conjugate_b=False)
-
-    def target_encoder(self, head, relation, tail, mode):
-        return head if mode == 'head-batch' else tail
-
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target)
-        return self.margin_gamma.item() - self.space.distance(query, target, **self.space_kwargs)
+        return self._multiply_query(head, tail, self._relation_unit(relation), mode)
 
     def score_query_entities(self, query, entity_embedding):
         if self.score_mode == 'cosine':
@@ -729,7 +708,7 @@ class RotatE(KGEBase):
             return _RotatEScoreQueryEntities.apply(re_q, im_q, re_e, im_e, gamma)
 
         sqdist = self.space.pairwise_sqdist(query, entity_embedding)
-        return self.margin_gamma.item() - torch.sqrt(sqdist.clamp_min(1e-12))
+        return self.margin_gamma - torch.sqrt(sqdist.clamp_min(1e-12))
 
 
 # =============================================================================
@@ -741,18 +720,17 @@ class pRotatE(KGEBase):
     pRotatE: Knowledge Graph Embedding by Relational Rotation (Phase only).
     Maps phases in R^D onto the torus (S^1)^D in R^{2D} as [cos(theta), sin(theta)]
     so query_encoder, target_encoder, score(), and KGAU losses share the exact same space.
+    Distance = modulus * sum_i |e^{i a_i} - e^{i b_i}| = modulus * sum_i 2|sin((a_i - b_i) / 2)|.
     '''
 
-    def __init__(self, embedding_range, margin_gamma, modulus, score_mode='distance', space=None, norm_p=None, **kwargs):
-        super().__init__(space=space, norm_p=norm_p)
+    def __init__(self, embedding_range, margin_gamma, modulus, **kwargs):
+        super().__init__(**kwargs)
         self.margin_gamma = margin_gamma
         self.embedding_range = embedding_range
         self.modulus = modulus
-        self.score_mode = score_mode
-        self.pi = 3.14159265358979323846
 
     def _get_phase(self, x):
-        return x / (self.embedding_range.item() / self.pi)
+        return x * (math.pi / self.embedding_range)
 
     @staticmethod
     def _phase_to_torus(phase):
@@ -767,53 +745,29 @@ class pRotatE(KGEBase):
         return self._phase_to_torus(phase_q)
 
     def target_encoder(self, head, relation, tail, mode):
-        phase_t = self._get_phase(head) if mode == 'head-batch' else self._get_phase(tail)
-        return self._phase_to_torus(phase_t)
+        return self._phase_to_torus(self._get_phase(head if mode == 'head-batch' else tail))
 
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
+    def pair_score(self, query, target, head_bias=0.0, tail_bias=0.0):
         if self.score_mode == 'cosine':
             return self._kgau_manifold_score(query, target)
-
         re_q, im_q = self._split_complex(query)
         re_t, im_t = self._split_complex(target)
         chord = torch.sqrt((re_q - re_t) ** 2 + (im_q - im_t) ** 2 + 1e-12)
-        return self.margin_gamma.item() - chord.sum(dim=-1) * self.modulus
+        return self.margin_gamma - chord.sum(dim=-1) * self.modulus
 
 
 # =============================================================================
 # QuatE
 # =============================================================================
 
-class QuatE(KGEBase):
-    '''
-    QuatE: Quaternion Knowledge Graph Embeddings via MatrixSpace (block_size=4).
-    '''
-
-    def __init__(self, score_mode='distance', space=None, norm_p=None, **kwargs):
-        if space is None:
-            space = MatrixSpace(block_size=4, curvature=0.0, norm_mode='block', dist_mode='l1')
-        super().__init__(space=space, norm_p=norm_p)
-        self.score_mode = score_mode
+class QuatE(_InnerProductKGE):
+    '''QuatE: Quaternion Knowledge Graph Embeddings via MatrixSpace (block_size=4).'''
+    DEFAULT_SPACE = dict(block_size=4, curvature=0.0, norm_mode='block', dist_mode='l1')
 
     def query_encoder(self, head, relation, tail, mode):
-        rel_norm = self.space.normalize(relation, **self.space_kwargs)
-        if mode == 'head-batch':
-            return self.space.multiply(tail, rel_norm, conjugate_b=True)
-        return self.space.multiply(head, rel_norm, conjugate_b=False)
-
-    def target_encoder(self, head, relation, tail, mode):
-        return head if mode == 'head-batch' else tail
-
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target)
-        return self.space.inner_product(query, target)
+        # W_r / |W_r|: đơn vị hoá quaternion (luôn chuẩn L2, KHÔNG dùng norm_p của khoảng cách)
+        rel_unit = self.space.normalize(relation)
+        return self._multiply_query(head, tail, rel_unit, mode)
 
 
 # =============================================================================
@@ -823,40 +777,29 @@ class QuatE(KGEBase):
 class TransERR(KGEBase):
     '''
     TransERR: Translation-based KGE via Efficient Relation Rotation in MatrixSpace (block_size=4).
+    d(h, r, t) = || h (x) w_h/|w_h| + r - t (x) w_t/|w_t| ||,  relation = [w_h | r | w_t].
     '''
+    DEFAULT_SPACE = dict(block_size=4, curvature=0.0, norm_mode='block', dist_mode='l1')
 
-    def __init__(self, margin_gamma, embedding_range=None, score_mode='distance', space=None, norm_p=None, **kwargs):
-        if space is None:
-            space = MatrixSpace(block_size=4, curvature=0.0, norm_mode='block', dist_mode='l1')
-        super().__init__(space=space, norm_p=norm_p)
+    def __init__(self, margin_gamma, **kwargs):
+        super().__init__(**kwargs)
         self.margin_gamma = margin_gamma
-        self.score_mode = score_mode
+
+    def _rotate(self, x, w):
+        '''x (x) unit(w): đơn vị hoá quaternion bằng chuẩn L2 (không dùng norm_p).'''
+        return self.space.multiply(x, self.space.normalize(w), conjugate_b=False)
 
     def query_encoder(self, head, relation, tail, mode):
         wh, r, wt = torch.chunk(relation, 3, dim=-1)
         if mode == 'head-batch':
-            wt_norm = self.space.normalize(wt, **self.space_kwargs)
-            rot_t = self.space.multiply(tail, wt_norm, conjugate_b=False)
-            return self.space.mobius_add(rot_t, -r)
-        wh_norm = self.space.normalize(wh, **self.space_kwargs)
-        rot_h = self.space.multiply(head, wh_norm, conjugate_b=False)
-        return self.space.mobius_add(rot_h, r)
+            return self.space.mobius_add(self._rotate(tail, wt), -r)
+        return self.space.mobius_add(self._rotate(head, wh), r)
 
     def target_encoder(self, head, relation, tail, mode):
         wh, _, wt = torch.chunk(relation, 3, dim=-1)
         if mode == 'head-batch':
-            wh_norm = self.space.normalize(wh, **self.space_kwargs)
-            return self.space.multiply(head, wh_norm, conjugate_b=False)
-        wt_norm = self.space.normalize(wt, **self.space_kwargs)
-        return self.space.multiply(tail, wt_norm, conjugate_b=False)
-
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target)
-        return self.margin_gamma.item() - self.space.distance(query, target, **self.space_kwargs)
+            return self._rotate(head, wh)
+        return self._rotate(tail, wt)
 
 
 # =============================================================================
@@ -865,57 +808,32 @@ class TransERR(KGEBase):
 
 class MuRP(KGEBase):
     '''
-    MuRP: Multi-Relational Poincaré model (and curved MatrixSpace generalization).
+    MuRP (Balazevic et al., 2019):
+        phi(h, r, t) = -d_c( exp_0(R_r log_0(h)),  t (+) r_r )^2 + b_h + b_t
+    relation = [R_r | r_r]. R_r tác động lên CHỦ THỂ (tangent space), phép tịnh tiến Möbius r_r
+    tác động lên ĐỐI TƯỢNG t (không phải lên đầu: Möbius không giao hoán/kết hợp).
+    d là đối xứng nên head-batch chỉ cần hoán đổi vai trò query/target, không cần chia cho R_r.
     '''
+    DEFAULT_SPACE = dict(block_size=1, curvature=-1.0, norm_mode='global', dist_mode='squared_geodesic')
 
-    def __init__(self, score_mode='distance', space=None, norm_p=None, **kwargs):
-        if space is None:
-            space = MatrixSpace(block_size=1, curvature=-1.0, norm_mode='global', dist_mode='squared_geodesic')
-        super().__init__(space=space, norm_p=norm_p)
-        self.score_mode = score_mode
+    def _norm(self, x):
+        return self.space.normalize(x, **self.space_kwargs)
+
+    def _subject(self, head, Ru):
+        '''exp_0(R_r log_0(h)).'''
+        return self._norm(self.space.expmap0(self.space.logmap0(self._norm(head)) * Ru))
+
+    def _object(self, tail, rvh):
+        '''t (+) r_r.'''
+        return self._norm(self.space.mobius_add(self._norm(tail), self._norm(rvh)))
 
     def query_encoder(self, head, relation, tail, mode):
         Ru, rvh = torch.chunk(relation, 2, dim=-1)
-        rvh_n = self.space.normalize(rvh, **self.space_kwargs)
-
-        if mode == 'head-batch':
-            tail_n = self.space.normalize(tail, **self.space_kwargs)
-            v_inv = self.space.normalize(self.space.mobius_add(tail_n, -rvh_n), **self.space_kwargs)
-            v_e = self.space.logmap0(v_inv)
-            Ru_safe = torch.where(
-                Ru.abs() < 1e-3,
-                torch.where(Ru >= 0, torch.full_like(Ru, 1e-3), torch.full_like(Ru, -1e-3)),
-                Ru,
-            )
-            v_W = v_e / Ru_safe
-            v_m = self.space.expmap0(v_W)
-            return self.space.normalize(v_m, **self.space_kwargs)
-
-        head_n = self.space.normalize(head, **self.space_kwargs)
-        u_e = self.space.logmap0(head_n)
-        u_W = u_e * Ru
-        u_m = self.space.normalize(self.space.expmap0(u_W), **self.space_kwargs)
-        query = self.space.mobius_add(u_m, rvh_n)
-        return self.space.normalize(query, **self.space_kwargs)
+        return self._object(tail, rvh) if mode == 'head-batch' else self._subject(head, Ru)
 
     def target_encoder(self, head, relation, tail, mode):
-        target = head if mode == 'head-batch' else tail
-        return self.space.normalize(target, **self.space_kwargs)
-
-    def score(self, head, relation, tail, head_bias=0.0, tail_bias=0.0, mode='tail-batch'):
-        if isinstance(head_bias, str):
-            mode = head_bias
-            head_bias = 0.0
-            tail_bias = 0.0
-
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target) + head_bias + tail_bias
-
-        sqdist = self.space.distance(query, target, **self.space_kwargs)
-        return -sqdist + head_bias + tail_bias
+        Ru, rvh = torch.chunk(relation, 2, dim=-1)
+        return self._subject(head, Ru) if mode == 'head-batch' else self._object(tail, rvh)
 
 
 # =============================================================================
@@ -924,26 +842,23 @@ class MuRP(KGEBase):
 
 class AttH(KGEBase):
     '''
-    AttH: Hyperbolic Attention Model (2D Givens Reflection + Rotation) over MatrixSpace.
+    AttH (Chami et al., 2020):
+        Q(h, r) = exp_0(Att(Rot_r(h), Ref_r(h))) (+) exp_0(r_r)
+        phi(h, r, t) = -d_c(Q(h, r), exp_0(t))^2 + b_h + b_t
+    Entity là vector tiếp tuyến tại gốc. relation = [rot | ref | trans | context].
+    head-batch: hoán đổi vai trò (query = exp_0(t), target = Q(h, r)) vì phép
+    "nghịch đảo" Q^{-1} không chính xác (attention phụ thuộc đầu vào, Möbius không đẳng cự phải).
     '''
-
-    def __init__(self, score_mode='distance', space=None, norm_p=None, **kwargs):
-        if space is None:
-            space = MatrixSpace(block_size=1, curvature=-1.0, norm_mode='global', dist_mode='squared_geodesic')
-        super().__init__(space=space, norm_p=norm_p)
-        self.score_mode = score_mode
+    DEFAULT_SPACE = dict(block_size=1, curvature=-1.0, norm_mode='global', dist_mode='squared_geodesic')
 
     @staticmethod
-    def _givens_rotation(rot, entity, inverse=False):
+    def _givens_rotation(rot, entity):
         dim = entity.size(-1)
         if dim % 2 != 0:
             raise ValueError(f'AttH requires even embedding dim, got {dim}')
         half = dim // 2
         theta = rot[..., :half]
-        cos_t = torch.cos(theta)
-        sin_t = torch.sin(theta)
-        if inverse:
-            sin_t = -sin_t
+        cos_t, sin_t = torch.cos(theta), torch.sin(theta)
         x1, x2 = entity[..., :half], entity[..., half:]
         return torch.cat([cos_t * x1 - sin_t * x2, sin_t * x1 + cos_t * x2], dim=-1)
 
@@ -954,42 +869,37 @@ class AttH(KGEBase):
             raise ValueError(f'AttH requires even embedding dim, got {dim}')
         half = dim // 2
         phi = ref[..., :half]
-        cos_p = torch.cos(phi)
-        sin_p = torch.sin(phi)
+        cos_p, sin_p = torch.cos(phi), torch.sin(phi)
         x1, x2 = entity[..., :half], entity[..., half:]
         return torch.cat([cos_p * x1 + sin_p * x2, sin_p * x1 - cos_p * x2], dim=-1)
 
     @staticmethod
     def _attend_transforms(ref_x, rot_x, context_vec):
         cands = torch.stack([ref_x, rot_x], dim=-2)
-        scale = 1.0 / np.sqrt(ref_x.size(-1))
+        scale = ref_x.size(-1) ** -0.5
         att_weights = torch.sum(context_vec.unsqueeze(-2) * cands * scale, dim=-1, keepdim=True)
         att_weights = torch.softmax(att_weights, dim=-2)
         return torch.sum(att_weights * cands, dim=-2)
 
-    def query_encoder(self, head, relation, tail, mode):
+    def _embed_entity(self, x):
+        return self.space.normalize(self.space.expmap0(x))
+
+    def _transform_head(self, head, relation):
         rot, ref, rel, context_vec = torch.chunk(relation, 4, dim=-1)
-        rel_h = self.space.normalize(self.space.expmap0(rel))
+        att = self._attend_transforms(
+            self._givens_reflection(ref, head), self._givens_rotation(rot, head), context_vec
+        )
+        return self.space.normalize(self.space.mobius_add(self._embed_entity(att), self._embed_entity(rel)))
 
+    def query_encoder(self, head, relation, tail, mode):
         if mode == 'head-batch':
-            tail_h = self.space.normalize(self.space.expmap0(tail))
-            inv_trans = self.space.normalize(self.space.mobius_add(-rel_h, tail_h))
-            u = self.space.logmap0(inv_trans)
-            rot_u = self._givens_rotation(rot, u, inverse=True)
-            ref_u = self._givens_reflection(ref, u)
-            att_u = self._attend_transforms(ref_u, rot_u, context_vec)
-            return self.space.normalize(self.space.expmap0(att_u))
-
-        rot_q = self._givens_rotation(rot, head, inverse=False)
-        ref_q = self._givens_reflection(ref, head)
-        att_q = self._attend_transforms(ref_q, rot_q, context_vec)
-
-        lhs = self.space.normalize(self.space.expmap0(att_q))
-        return self.space.normalize(self.space.mobius_add(lhs, rel_h))
+            return self._embed_entity(tail)
+        return self._transform_head(head, relation)
 
     def target_encoder(self, head, relation, tail, mode):
-        target = head if mode == 'head-batch' else tail
-        return self.space.normalize(self.space.expmap0(target))
+        if mode == 'head-batch':
+            return self._transform_head(head, relation)
+        return self._embed_entity(tail)
 
     def score(self, head, relation, tail, mode):
         query = self.query_encoder(head, relation, tail, mode)
@@ -1013,7 +923,6 @@ KGE_SCORERS = {
     'AttH': AttH,
 }
 
-
 # =============================================================================
 # KGEModel: embedding tables + train/eval loop around a MatrixSpace scorer
 # =============================================================================
@@ -1024,13 +933,7 @@ class KGEModel(nn.Module):
     algebraic scoring to a `KGEBase` scorer backed by `MatrixSpace`.
     '''
 
-    def __init__(
-        self,
-        model_name,
-        nentity,
-        nrelation,
-        dim,
-        margin_gamma,
+    def __init__(self, model_name, nentity, nrelation, dim, margin_gamma,
         double_entity_embedding=False,
         double_relation_embedding=False,
         score_mode='distance',
@@ -1082,8 +985,10 @@ class KGEModel(nn.Module):
         self.relation_dim = dim * 2 if double_relation_embedding else dim
 
         # Adjust relation_dim for models with composite relation parameter blocks
-        if model_name == 'TransERR':
-            self.relation_dim = self.entity_dim * 3
+        if model_name in ('MuRE', 'MuRP'):
+            self.relation_dim = self.entity_dim * 2  # [R_diag | r_translation]
+        elif model_name == 'TransERR':
+            self.relation_dim = self.entity_dim * 3  # w_h, r, w_t
         elif model_name == 'AttH':
             self.relation_dim = self.entity_dim * 4  # rot, ref, trans, context_vec
 
@@ -1117,10 +1022,17 @@ class KGEModel(nn.Module):
             b=self.embedding_range.item()
         )
 
-        if model_name in ['MuRE', 'MuRP']:
-            self.head_bias = nn.Parameter(torch.zeros(nentity))
-            self.tail_bias = nn.Parameter(torch.zeros(nentity))
+        if model_name in _BIAS_MODELS:
+            use_bias = not (model_name == 'MuRP' and score_mode == 'cosine')
+            self.head_bias = nn.Parameter(torch.zeros(nentity), requires_grad=use_bias)
+            self.tail_bias = nn.Parameter(torch.zeros(nentity), requires_grad=use_bias)
 
+            if model_name in ('MuRE', 'MuRP'):
+                with torch.no_grad():
+                    nn.init.uniform_(self.entity_embedding, a=-1e-3, b=1e-3)
+                    nn.init.uniform_(self.relation_embedding[:, :self.entity_dim], a=0.9, b=1.1)
+                    nn.init.uniform_(self.relation_embedding[:, self.entity_dim:], a=-1e-3, b=1e-3)
+                    
         if model_name == 'pRotatE':
             self.modulus = nn.Parameter(torch.Tensor([0.5 * self.embedding_range.item()]))
 
@@ -1227,21 +1139,39 @@ class KGEModel(nn.Module):
             return bool(force_act)
         return (not self.act_train_only) or self.training
 
-    def _apply_score_activation(
-        self, raw_dist: torch.Tensor, force_act: bool = None
-    ) -> torch.Tensor:
+    def _apply_score_activation(self, raw_dist: torch.Tensor, force_act: bool = None) -> torch.Tensor:
         if not self.has_active_score_activation(force_act=force_act):
             return raw_dist
         return self.score_activation(raw_dist)
 
+    # ------------------------------------------------------------------
+    # score <-> energy
+    # ------------------------------------------------------------------
+    @property
+    def _energy_kind(self):
+        '''margin: E = gamma - s | distance: E = -s | inner: E = -s (không activation).'''
+        if self.score_mode == 'cosine' or self.model_name in _BIAS_MODELS:
+            return 'distance'
+        if self.model_name in _MARGIN_MODELS:
+            return 'margin'
+        return 'inner'
+
+    def _score_to_energy(self, score: torch.Tensor, use_act: bool = None) -> torch.Tensor:
+        kind = self._energy_kind
+        if kind == 'inner':  # DistMult / ComplEx / QuatE ở chế độ distance (inner product)
+            return -score
+        energy = (self.margin_gamma if kind == 'margin' else 0.0) - score
+        if self.score_mode == 'cosine' and not self.has_active_score_activation(force_act=use_act):
+            return energy
+        return self._apply_score_activation(energy.clamp_min(0.0), force_act=use_act)
+
     def _score_raw(self, sample, mode: str = 'single') -> torch.Tensor:
-        head, relation, tail, score_mode_arg, head_bias, tail_bias = self._lookup_triple(sample, mode)
-        if self.model_name in ['MuRE', 'MuRP']:
+        head, relation, tail, enc_mode, head_bias, tail_bias = self._lookup_triple(sample, mode)
+        if self.model_name in _BIAS_MODELS:
             return self.kge_scorer.score(
-                head, relation, tail,
-                head_bias=head_bias, tail_bias=tail_bias, mode=score_mode_arg,
+                head, relation, tail, enc_mode, head_bias=head_bias, tail_bias=tail_bias
             )
-        return self.kge_scorer.score(head, relation, tail, mode=score_mode_arg)
+        return self.kge_scorer.score(head, relation, tail, enc_mode)
 
     def compute_energy(
         self,
@@ -1257,42 +1187,125 @@ class KGEModel(nn.Module):
         raw_score = self._score_raw(sample, mode=mode)
         if mode == 'single':
             raw_score = raw_score.squeeze(-1)
-
-        if self.score_mode == 'cosine':
-            raw_energy = -raw_score
-            if self.has_active_score_activation(force_act=use_act):
-                return self._apply_score_activation(raw_energy.clamp_min(0.0), force_act=use_act)
-            return raw_energy
-
-        if self.model_name in ['TransE', 'RotatE', 'pRotatE', 'TransERR']:
-            raw_dist = (self.margin_gamma - raw_score).clamp_min(0.0)
-            return self._apply_score_activation(raw_dist, force_act=use_act)
-
-        if self.model_name in ['MuRE', 'MuRP', 'AttH']:
-            raw_dist = (-raw_score).clamp_min(0.0)
-            return self._apply_score_activation(raw_dist, force_act=use_act)
-
-        # DistMult / ComplEx / QuatE ở chế độ distance (inner product)
-        return -raw_score
+        return self._score_to_energy(raw_score, use_act=use_act)
 
     def forward(self, sample, mode: str = 'single') -> torch.Tensor:
         raw_score = self._score_raw(sample, mode=mode)
-        if not self.has_active_score_activation():
+        kind = self._energy_kind
+        if kind == 'inner' or not self.has_active_score_activation():
             return raw_score
+        offset = self.margin_gamma if kind == 'margin' else 0.0
+        return offset - self._score_to_energy(raw_score)
 
-        if self.score_mode == 'cosine':
-            raw_dist = (-raw_score).clamp_min(0.0)
-            return -self._apply_score_activation(raw_dist)
+    # ------------------------------------------------------------------
+    # all-entity / subset-entity scoring
+    # ------------------------------------------------------------------
+    @property
+    def _can_score_query_entities(self):
+        '''
+        True nếu target_encoder == embedding thô của thực thể (không phụ thuộc relation,
+        không biến đổi) và không có bias => dùng được score_query_entities(query, E).
+        '''
+        return not (
+            hasattr(self, 'head_bias')
+            or self.tangent_entities
+            or self.model_name in ('pRotatE', 'TransERR')
+        )
 
-        if self.model_name in ['TransE', 'RotatE', 'pRotatE', 'TransERR']:
-            raw_dist = (self.margin_gamma - raw_score).clamp_min(0.0)
-            return self.margin_gamma - self._apply_score_activation(raw_dist)
+    def _default_chunk_size(self, batch_size, num_cand, bytes_budget=512 * 1024 * 1024):
+        per_entity = max(batch_size * self.entity_embedding.size(1) * 4 * 2, 1)
+        return max(256, min(num_cand, bytes_budget // per_entity))
 
-        if self.model_name in ['MuRE', 'MuRP', 'AttH']:
-            raw_dist = (-raw_score).clamp_min(0.0)
-            return -self._apply_score_activation(raw_dist)
+    def _query_for(self, positive_sample, mode):
+        '''Query [M, D] của từng bộ ba dương (ghép với embedding thô của ứng viên).'''
+        head = self.entity_embedding[positive_sample[:, 0]].unsqueeze(1)
+        relation = self.relation_embedding[positive_sample[:, 1]].unsqueeze(1)
+        tail = self.entity_embedding[positive_sample[:, 2]].unsqueeze(1)
+        enc_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
+        return self.kge_scorer.query_encoder(head, relation, tail, enc_mode).squeeze(1)
 
-        return raw_score
+    def _compute_energy_broadcast(
+        self, positive_sample, entity_ids=None, mode='tail-batch', use_act=False, chunk_size=4096
+    ):
+        '''
+        Model có bias thực thể (MuRE / MuRP / AttH): chấm đúng hàm score của scorer cho
+        phía cố định [M, 1, d] với từng chunk ứng viên [1, C, d] (broadcast, không gather [M, C, d]).
+        entity_ids=None -> toàn bộ thực thể.
+        '''
+        ent = self.entity_embedding
+        cand_ids = (
+            torch.arange(self.nentity, device=positive_sample.device)
+            if entity_ids is None else entity_ids
+        )
+        head_side = (mode == 'head-batch')
+        head_idx, rel_idx, tail_idx = positive_sample[:, 0], positive_sample[:, 1], positive_sample[:, 2]
+        relation = self.relation_embedding[rel_idx].unsqueeze(1)             # [M, 1, R]
+        fixed_idx = tail_idx if head_side else head_idx
+        fixed = ent[fixed_idx].unsqueeze(1)                                  # [M, 1, d]
+        fixed_bias = (self.tail_bias if head_side else self.head_bias)[fixed_idx].unsqueeze(1)
+        cand_bias_table = self.head_bias if head_side else self.tail_bias
+
+        num_cand = cand_ids.numel()
+        step = num_cand if (chunk_size is None or chunk_size <= 0) else min(int(chunk_size), num_cand)
+        chunks = []
+        for start in range(0, num_cand, step):
+            ids = cand_ids[start:start + step]
+            cand = ent[ids].unsqueeze(0)                                     # [1, C, d]
+            cand_bias = cand_bias_table[ids].unsqueeze(0)                    # [1, C]
+            if head_side:
+                score = self.kge_scorer.score(
+                    cand, relation, fixed, mode, head_bias=cand_bias, tail_bias=fixed_bias
+                )
+            else:
+                score = self.kge_scorer.score(
+                    fixed, relation, cand, mode, head_bias=fixed_bias, tail_bias=cand_bias
+                )
+            chunks.append(self._score_to_energy(score, use_act=use_act))     # [M, C]
+        return torch.cat(chunks, dim=1)
+
+    def compute_energy_for_entities(
+        self,
+        positive_sample: torch.Tensor,
+        entity_ids: torch.Tensor = None,
+        mode: str = 'tail-batch',
+        use_act: bool = False,
+        chunk_size: int = None,
+    ) -> torch.Tensor:
+        '''
+        Ma trận năng lượng [M, C] với tập thực thể `entity_ids` (1D LongTensor [C]);
+        entity_ids=None nghĩa là toàn bộ thực thể. Ưu tiên fast-path ma trận,
+        tự chia chunk theo thực thể để tránh OOM.
+        '''
+        num_cand = self.nentity if entity_ids is None else entity_ids.size(0)
+        batch_size = positive_sample.size(0)
+        if num_cand == 0 or batch_size == 0:
+            return positive_sample.new_empty((batch_size, num_cand), dtype=self.entity_embedding.dtype)
+
+        if hasattr(self, 'head_bias'):  # MuRE / MuRP / AttH
+            return self._compute_energy_broadcast(
+                positive_sample, entity_ids, mode=mode, use_act=use_act, chunk_size=chunk_size or 4096
+            )
+
+        if self._can_score_query_entities:
+            candidates = self.entity_embedding if entity_ids is None else self.entity_embedding[entity_ids]
+            query = self._query_for(positive_sample, mode)
+            try:
+                scores = self.kge_scorer.score_query_entities(query, candidates)
+                return self._score_to_energy(scores, use_act=use_act)
+            except NotImplementedError:
+                pass
+
+        if chunk_size is None or chunk_size <= 0:
+            chunk_size = self._default_chunk_size(batch_size, num_cand)
+        ids = (
+            torch.arange(self.nentity, device=positive_sample.device)
+            if entity_ids is None else entity_ids
+        )
+        chunks = []
+        for start in range(0, num_cand, chunk_size):
+            cand_ids = ids[start:start + chunk_size].unsqueeze(0).expand(batch_size, -1)
+            chunks.append(self.compute_energy((positive_sample, cand_ids), mode=mode, use_act=use_act))
+        return torch.cat(chunks, dim=1)
 
     def compute_energy_all_entities(
         self,
@@ -1301,95 +1314,32 @@ class KGEModel(nn.Module):
         use_act: bool = False,
         chunk_size: int = None,
     ) -> torch.Tensor:
-        '''
-        Tính ma trận năng lượng [M, nentity] với toàn bộ tập thực thể:
-        ưu tiên fast-path ma trận khi không kích hoạt activation/bias,
-        tự động chia chunk theo entity để tránh OOM khi cần.
-        '''
-        scorer = self.kge_scorer
-        can_fast_path = (
-            not hasattr(self, 'head_bias')
-            and not self.tangent_entities
-            and self.model_name != 'pRotatE'
+        '''Ma trận năng lượng [M, nentity] với toàn bộ tập thực thể.'''
+        return self.compute_energy_for_entities(
+            positive_sample, None, mode=mode, use_act=use_act, chunk_size=chunk_size
         )
-        if can_fast_path:
-            head = self.entity_embedding[positive_sample[:, 0]].unsqueeze(1)
-            relation = self.relation_embedding[positive_sample[:, 1]].unsqueeze(1)
-            tail = self.entity_embedding[positive_sample[:, 2]].unsqueeze(1)
-            enc_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
-            query = scorer.query_encoder(head, relation, tail, enc_mode).squeeze(1)
-            try:
-                scores = scorer.score_query_entities(query, self.entity_embedding)
-                if self.score_mode == 'cosine':
-                    raw_energy = (-scores).clamp_min(0.0)
-                elif self.model_name in ['TransE', 'RotatE', 'pRotatE', 'TransERR']:
-                    raw_energy = (self.margin_gamma - scores).clamp_min(0.0)
-                else:
-                    raw_energy = -scores
-                return self._apply_score_activation(raw_energy, force_act=use_act)
-            except NotImplementedError:
-                pass
-
-        nentity = self.nentity
-        batch_size = positive_sample.size(0)
-        device = positive_sample.device
-        if chunk_size is None or chunk_size <= 0:
-            entity_dim = self.entity_embedding.size(1)
-            bytes_budget = 512 * 1024 * 1024
-            per_entity = max(batch_size * entity_dim * 4 * 2, 1)
-            chunk_size = max(256, min(nentity, bytes_budget // per_entity))
-
-        chunks = []
-        for start in range(0, nentity, chunk_size):
-            end = min(start + chunk_size, nentity)
-            candidates = torch.arange(start, end, device=device, dtype=torch.long)
-            cand_ids = candidates.unsqueeze(0).expand(batch_size, -1)
-            chunks.append(
-                self.compute_energy((positive_sample, cand_ids), mode=mode, use_act=use_act)
-            )
-        return torch.cat(chunks, dim=1)
 
     def score_all_entities(self, positive_sample, mode='tail-batch'):
         '''
         Score each positive query against all entities without materializing [B, nentity, dim].
         '''
-        scorer = self.kge_scorer
-
-        if (
-            self.has_active_score_activation()
-            or hasattr(self, 'head_bias')
-            or self.tangent_entities
-            or self.model_name == 'pRotatE'
-        ):
+        if self.has_active_score_activation() or not self._can_score_query_entities:
             return self._score_all_entities_chunked(positive_sample, mode)
-
-        head = self.entity_embedding[positive_sample[:, 0]].unsqueeze(1)
-        relation = self.relation_embedding[positive_sample[:, 1]].unsqueeze(1)
-        tail = self.entity_embedding[positive_sample[:, 2]].unsqueeze(1)
-
-        enc_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
-        query = scorer.query_encoder(head, relation, tail, enc_mode).squeeze(1)  # [B, D]
-
+        query = self._query_for(positive_sample, mode)
         try:
-            return scorer.score_query_entities(query, self.entity_embedding)
+            return self.kge_scorer.score_query_entities(query, self.entity_embedding)
         except NotImplementedError:
             return self._score_all_entities_chunked(positive_sample, mode)
 
     def _score_all_entities_chunked(self, positive_sample, mode, chunk_size=None):
         '''Fallback: score entity id chunks through forward().'''
-        nentity = self.nentity
         batch_size = positive_sample.size(0)
-        device = positive_sample.device
         if chunk_size is None:
-            entity_dim = self.entity_embedding.size(1)
-            bytes_budget = 512 * 1024 * 1024
-            per_entity = max(batch_size * entity_dim * 4 * 2, 1)
-            chunk_size = max(256, min(nentity, bytes_budget // per_entity))
-
+            chunk_size = self._default_chunk_size(batch_size, self.nentity)
         chunks = []
-        for start in range(0, nentity, chunk_size):
-            end = min(start + chunk_size, nentity)
-            candidates = torch.arange(start, end, device=device, dtype=torch.long)
+        for start in range(0, self.nentity, chunk_size):
+            end = min(start + chunk_size, self.nentity)
+            candidates = torch.arange(start, end, device=positive_sample.device, dtype=torch.long)
             negative_sample = candidates.unsqueeze(0).expand(batch_size, -1)
             chunks.append(self((positive_sample, negative_sample), mode=mode))
         return torch.cat(chunks, dim=1)
@@ -1416,6 +1366,15 @@ class KGEModel(nn.Module):
 
         loss.backward()
         optimizer.step()
+
+        # Giữ vector tịnh tiến hyperbolic rvh bên trong quả cầu Poincaré (tránh kẹp biên chết gradient)
+        if model.model_name == 'MuRP' and model.space.is_hyperbolic:
+            with torch.no_grad():
+                rvh = model.relation_embedding[:, model.entity_dim:]
+                max_rvh_norm = 0.90 / (abs(model.space.kappa_float) ** 0.5)
+                norms = rvh.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                scale = (max_rvh_norm / norms).clamp_max(1.0)
+                rvh.mul_(scale)
 
         return log
 

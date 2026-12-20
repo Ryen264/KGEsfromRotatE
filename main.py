@@ -18,6 +18,8 @@ try:
         build_training_optimizer,
         set_optimizer_learning_rates,
         update_kgau_gamma_schedule,
+        update_qs_gamma_schedule,
+        set_qs_entity_stats,
     )
     from code.strategy import get_strategy, resolve_strategy_name
 except ImportError:
@@ -28,6 +30,8 @@ except ImportError:
         build_training_optimizer,
         set_optimizer_learning_rates,
         update_kgau_gamma_schedule,
+        update_qs_gamma_schedule,
+        set_qs_entity_stats,
     )
     from strategy import get_strategy, resolve_strategy_name
 
@@ -169,6 +173,23 @@ def parse_args(args=None):
     parser.add_argument('--gamma_schedule_end', default=0.1, type=float)
     parser.add_argument('--gamma_schedule_start_epoch', default=0, type=int)
     parser.add_argument('--gamma_schedule_epochs', default=0, type=int)
+
+    # Cải tiến 4: Geometry-First Warm-up cho qs_gamma
+    parser.add_argument('--qs_warmup_schedule', action='store_true')
+    parser.add_argument('--qs_warmup_start_mult', default=0.0, type=float)
+    parser.add_argument('--qs_warmup_start_epoch', default=0, type=int)
+    parser.add_argument('--qs_warmup_epochs', default=0, type=int)
+
+    # Cải tiến 5: Xấp xỉ LogSumExp bằng In-Batch + Random Entities
+    parser.add_argument('--qs_approx_mode', default='full', type=str,
+                        choices=['full', 'in_batch_random'])
+    parser.add_argument('--qs_num_random_entities', default=512, type=int)
+    parser.add_argument('--qs_use_log_q', default=True,
+                        type=lambda v: str(v).lower() in ('true', '1', 'yes'))
+
+    # (Tùy chọn) Bổ sung luôn 2 cờ HQS hiện chưa khai báo trong parse_args
+    parser.add_argument('--qs_hard_sampling', action='store_true')
+    parser.add_argument('--qs_pick_temp', default=1.0, type=float)
 
     parser.add_argument('--nentity', type=int, default=0, help='DO NOT MANUALLY SET')
     parser.add_argument('--nrelation', type=int, default=0, help='DO NOT MANUALLY SET')
@@ -441,6 +462,13 @@ def main(args):
         strategy = get_strategy(args)
         train_iterator = strategy.build_train_iterator(train_triples, nentity, nrelation)
 
+        if (
+            getattr(args, 'loss', '') == 'kgau_qs'
+            and getattr(args, 'qs_approx_mode', 'full') == 'in_batch_random'
+            and getattr(args, 'qs_use_log_q', True)
+        ):
+            set_qs_entity_stats(train_triples, nentity)
+
         current_learning_rate = args.learning_rate
         optimizer = build_training_optimizer(kge_model, args)
         warm_up_epochs_val = args.warm_up_epochs if args.warm_up_epochs is not None else args.epochs // 2
@@ -475,6 +503,8 @@ def main(args):
             args.current_epoch = epoch
             if getattr(args, 'gamma_linear_schedule', False):
                 update_kgau_gamma_schedule(args)
+            if getattr(args, 'qs_warmup_schedule', False):
+                update_qs_gamma_schedule(args)
 
             step_bar = tqdm(
                 range(steps_per_epoch_val),
