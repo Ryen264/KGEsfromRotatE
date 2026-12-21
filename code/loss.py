@@ -25,6 +25,7 @@ from .space import MatrixSpace, build_space
 # và save_model() dùng json.dump(vars(args)) nên không lưu tensor vào args.
 _QS_ENTITY_LOG1M_P_SINGLE = None  # float64 [nentity]
 _QS_ENTITY_NENTITY = None
+_QS_ENTITY_KEY = None  # định danh dataset (tuỳ chọn) để tránh dùng nhầm thống kê của dataset khác
 
 
 def regularization(model, coeff, p):
@@ -34,9 +35,15 @@ def regularization(model, coeff, p):
     if coeff == 0.0:
         return None, {}
 
+    relation = model.relation_embedding
+    if getattr(model, 'model_name', '') in ('MuRE', 'MuRP'):
+        # relation = [R_diag | r]: phần tử đơn vị của R_diag là 1, không phải 0 => kéo Ru về 1.
+        d = model.entity_dim
+        relation = torch.cat([relation[:, :d] - 1.0, relation[:, d:]], dim=1)
+
     regularization_term = coeff * (
         model.entity_embedding.norm(p=p) ** p +
-        model.relation_embedding.norm(p=p) ** p
+        relation.norm(p=p) ** p
     )
     return regularization_term, {'regularization': regularization_term.item()}
 
@@ -45,7 +52,7 @@ def weighted_mean(loss, subsampling_weight, uni_weight):
     if uni_weight or subsampling_weight is None:
         return loss.mean()
     weight = subsampling_weight.view(-1)
-    return (weight * loss.reshape(-1)).sum() / weight.sum()
+    return (weight * loss.reshape(-1)).sum() / weight.sum().clamp_min(1e-12)
 
 
 class KGELoss:
@@ -353,11 +360,16 @@ def get_kgau_uniform_embeddings(head, relation, tail, query_e, target_e, term_ke
 # -----------------------------------------------------------------------------
 
 def _schedule_progress(args, epoch, start_key, span_key):
-    '''Linear progress in [0, 1] from `start_key` over `span_key` epochs; None if span <= 0.'''
+    '''
+    Linear progress in [0, 1] from `start_key` over `span_key` epochs.
+    span is None (không đặt) -> dùng args.epochs; span <= 0 -> None (schedule tắt, hệ số = 1.0).
+    '''
     if epoch is None:
         epoch = getattr(args, 'current_epoch', 0)
     start_epoch = getattr(args, start_key, 0)
-    span = getattr(args, span_key, 0) or getattr(args, 'epochs', 1)
+    span = getattr(args, span_key, None)
+    if span is None:
+        span = getattr(args, 'epochs', 1)
     if span <= 0:
         return None
     return max(0.0, min(1.0, float(epoch - start_epoch) / float(span)))
@@ -398,12 +410,12 @@ def update_qs_gamma_schedule(args):
     return args.qs_schedule_mult
 
 
-def set_qs_entity_stats(train_triples, nentity: int):
+def set_qs_entity_stats(train_triples, nentity: int, key=None):
     '''
     Tính sẵn log(1 - c(e)/|T|) (float64) từ train_triples để hiệu chỉnh log-Q bias.
     Không đếm đúp self-loop (h == t) vì rút 1 triple chỉ đưa thực thể đó vào batch 1 lần.
     '''
-    global _QS_ENTITY_LOG1M_P_SINGLE, _QS_ENTITY_NENTITY
+    global _QS_ENTITY_LOG1M_P_SINGLE, _QS_ENTITY_NENTITY, _QS_ENTITY_KEY
     triples = np.asarray(train_triples, dtype=np.int64).reshape(-1, 3)
     heads, tails = triples[:, 0], triples[:, 2]
     counts = (
@@ -420,6 +432,7 @@ def set_qs_entity_stats(train_triples, nentity: int):
 
     _QS_ENTITY_LOG1M_P_SINGLE = torch.from_numpy(log1m_p)
     _QS_ENTITY_NENTITY = int(nentity)
+    _QS_ENTITY_KEY = key
 
 
 # -----------------------------------------------------------------------------
@@ -697,7 +710,12 @@ class KGAUQSLoss(BaseKGAULoss):
         if not self.qs_use_log_q:
             return cand_ids, None
 
-        if _QS_ENTITY_LOG1M_P_SINGLE is None or _QS_ENTITY_NENTITY != int(nentity):
+        expected_key = getattr(self.args, 'qs_stats_key', None)
+        if (
+            _QS_ENTITY_LOG1M_P_SINGLE is None
+            or _QS_ENTITY_NENTITY != int(nentity)
+            or (expected_key is not None and _QS_ENTITY_KEY != expected_key)
+        ):
             raise RuntimeError(
                 "qs_approx_mode='in_batch_random' với qs_use_log_q=True cần gọi "
                 "set_qs_entity_stats(train_triples, nentity) trước khi train."
@@ -705,7 +723,7 @@ class KGAUQSLoss(BaseKGAULoss):
         if _QS_ENTITY_LOG1M_P_SINGLE.device != device:
             _QS_ENTITY_LOG1M_P_SINGLE = _QS_ENTITY_LOG1M_P_SINGLE.to(device)
 
-        eff_b = max(int(positive_sample.size(0)) - 1, 1)
+        eff_b = max(int(positive_sample.size(0)) - 1, 0)  # số triple KHÁC triple đang xét trong batch
         p_b = -torch.expm1(eff_b * _QS_ENTITY_LOG1M_P_SINGLE[cand_ids])  # float64 [C]
         if num_random > 0:
             p_r = 1.0 if nentity <= 1 else -math.expm1(num_random * math.log1p(-1.0 / float(nentity)))
@@ -731,6 +749,11 @@ class KGAUQSLoss(BaseKGAULoss):
             logits = -energies / self.qs_temp
             if log_q is not None:
                 logits = logits - log_q.to(dtype=logits.dtype).unsqueeze(0)
+                # h_i, t_i của chính triple i luôn có mặt trong batch (Q = 1, log Q = 0): trả hai cột này
+                # về logit chưa hiệu chỉnh, tránh bị thổi phồng theo 1/Q(e) với thực thể hiếm.
+                self_cols = torch.searchsorted(cand_ids, sampled_triples[:, [0, 2]])  # [M, 2], luôn tồn tại
+                rows = torch.arange(logits.size(0), device=logits.device).unsqueeze(1).expand_as(self_cols)
+                logits[rows, self_cols] = (-energies[rows, self_cols] / self.qs_temp).to(logits.dtype)
             return logits, energies, cand_ids
 
         energies = model.compute_energy_all_entities(sampled_triples, **energy_kwargs)
@@ -740,9 +763,23 @@ class KGAUQSLoss(BaseKGAULoss):
     def _mask_known_positives(logits, positive_ids, cand_ids=None):
         '''
         In-place: set logits of known positive entities to -inf.
-          positive_ids: [M, k] entity ids, padded with -1.
+          positive_ids: - integer [M, k] entity ids padded with -1, or integer [M] (1vsAll class index);
+                        - bool / float [M, nentity] multi-hot (KvsAll), > 0.5 means positive.
           cand_ids:     sorted candidate ids (= columns of `logits`), or None if columns are all entities.
         '''
+        if positive_ids.is_floating_point() or positive_ids.dtype == torch.bool:
+            mask = positive_ids if positive_ids.dtype == torch.bool else positive_ids > 0.5
+            if cand_ids is not None:
+                mask = mask[:, cand_ids]
+            if mask.shape != logits.shape:
+                raise ValueError(
+                    f'multi-hot labels {tuple(positive_ids.shape)} incompatible with logits {tuple(logits.shape)}'
+                )
+            return logits.masked_fill_(mask, float('-inf'))
+        if positive_ids.dim() == 1:
+            positive_ids = positive_ids.unsqueeze(1)
+        if positive_ids.dim() != 2:
+            raise ValueError(f'unsupported positive label shape {tuple(positive_ids.shape)}')
         valid = positive_ids >= 0
         rows = torch.arange(positive_ids.size(0), device=logits.device).unsqueeze(1).expand_as(positive_ids)
         rows, ents = rows[valid], positive_ids[valid].long()
@@ -786,7 +823,7 @@ class KGAUQSLoss(BaseKGAULoss):
                 if cand_ids is not None:
                     keep = ~all_masked
                     if not keep.any():
-                        return energies.new_zeros(()), cand_size
+                        return (energies * 0.0).sum(), cand_size  # giữ đồ thị gradient
                     scaled_logits = scaled_logits[keep]
                     perm = perm[keep]
                 else:
