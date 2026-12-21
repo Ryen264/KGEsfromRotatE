@@ -204,11 +204,15 @@ class TransE(KGEBase):
     def score_query_entities(self, query, entity_embedding):
         if self.score_mode == 'cosine':
             return super().score_query_entities(query, entity_embedding)
-        if self.space.is_flat:
-            p = self.space_kwargs.get('p', 1 if self.space.dist_mode == 'l1' else 2)
-            return self.margin_gamma - torch.cdist(query, entity_embedding, p=p)
-        sqdist = self.space.pairwise_sqdist(self.space.normalize(query), self.space.normalize(entity_embedding))
-        return self.margin_gamma - torch.sqrt(sqdist.clamp_min(1e-12))
+        if self.score_mode == 'distance' and self.space.is_flat:
+            mode = self.space.effective_dist_mode(self.space_kwargs.get('p'))
+            if mode == 'l1':
+                return self.margin_gamma - torch.cdist(query, entity_embedding, p=1)
+            if mode == 'geodesic':
+                return self.margin_gamma - torch.cdist(query, entity_embedding, p=2)
+            if mode == 'squared_geodesic':
+                return self.margin_gamma - torch.cdist(query, entity_embedding, p=2) ** 2
+        return super().score_query_entities(query, entity_embedding)
 
 
 # =============================================================================
@@ -240,6 +244,7 @@ class MuRE(KGEBase):
       head-batch: query = t + r   , target = R h
     => |query - target| giống hệt nhau ở cả hai chiều và không cần chia cho R.
     '''
+    DEFAULT_SPACE = dict(block_size=1, curvature=0.0, dist_mode='squared_geodesic')
 
     def query_encoder(self, head, relation, tail, mode):
         Ru, rv = torch.chunk(relation, 2, dim=-1)
@@ -264,23 +269,6 @@ class ComplEx(_InnerProductKGE):
 
     def query_encoder(self, head, relation, tail, mode):
         return self._multiply_query(head, tail, relation, mode)
-
-    def target_encoder(self, head, relation, tail, mode):
-        return head if mode == 'head-batch' else tail
-
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target)
-        return self.space.inner_product(query, target)
-
-    def score_query_entities(self, query, entity_embedding):
-        if self.score_mode == 'cosine':
-            return super().score_query_entities(query, entity_embedding)
-        return query @ entity_embedding.transpose(0, 1)
-
 
 # =============================================================================
 # RotatE
@@ -682,7 +670,7 @@ class RotatE(KGEBase):
     '''
     RotatE: Knowledge Graph Embedding by Relational Rotation in MatrixSpace (block_size=2).
     '''
-    DEFAULT_SPACE = dict(block_size=2, curvature=0.0, norm_mode='block', dist_mode='l1')
+    DEFAULT_SPACE = dict(block_size=2, curvature=0.0, norm_mode='block', dist_mode='block_l2')
 
     def __init__(self, embedding_range, margin_gamma, **kwargs):
         super().__init__(**kwargs)
@@ -697,18 +685,21 @@ class RotatE(KGEBase):
     def query_encoder(self, head, relation, tail, mode):
         return self._multiply_query(head, tail, self._relation_unit(relation), mode)
 
-    def score_query_entities(self, query, entity_embedding):
-        if self.score_mode == 'cosine':
-            return super().score_query_entities(query, entity_embedding)
+    def _uses_block_l2(self):
+        '''Kernel Triton/chunked tính sum of moduli: chỉ hợp lệ khi space.distance cũng là block_l2.'''
+        return (
+            self.space.is_flat and self.space.k == 2
+            and self.space.effective_dist_mode(self.space_kwargs.get('p')) == 'block_l2'
+        )
 
-        if self.space.is_flat and self.space.k == 2:
+    def score_query_entities(self, query, entity_embedding):
+        if self.score_mode == 'distance' and self._uses_block_l2():
             re_q, im_q = self._split_complex(query)
             re_e, im_e = self._split_complex(entity_embedding)
             gamma = self.margin_gamma.detach().to(dtype=query.dtype, device=query.device)
             return _RotatEScoreQueryEntities.apply(re_q, im_q, re_e, im_e, gamma)
-
-        sqdist = self.space.pairwise_sqdist(query, entity_embedding)
-        return self.margin_gamma - torch.sqrt(sqdist.clamp_min(1e-12))
+        # cosine -> fast-path KGAU; distance khác block_l2 -> NotImplementedError => chunked score()
+        return super().score_query_entities(query, entity_embedding)
 
 
 # =============================================================================
@@ -901,14 +892,6 @@ class AttH(KGEBase):
             return self._transform_head(head, relation)
         return self._embed_entity(tail)
 
-    def score(self, head, relation, tail, mode):
-        query = self.query_encoder(head, relation, tail, mode)
-        target = self.target_encoder(head, relation, tail, mode)
-
-        if self.score_mode == 'cosine':
-            return self._kgau_manifold_score(query, target)
-        return -self.space.distance(query, target, **self.space_kwargs)
-
 
 KGE_SCORERS = {
     'TransE': TransE,
@@ -1006,12 +989,14 @@ class KGEModel(nn.Module):
         if self.space.is_hyperbolic and not self.tangent_entities:
             try:
                 import geoopt
-                self.entity_embedding = geoopt.ManifoldParameter(
-                    init_entity,
-                    manifold=geoopt.PoincareBall(c=abs(self.space.kappa_float)),
-                )
-            except ImportError:
-                self.entity_embedding = nn.Parameter(init_entity)
+            except ImportError as exc:
+                raise ImportError(
+                    'Hyperbolic entity embeddings require `geoopt` (pip install geoopt); '
+                    'a plain nn.Parameter would silently train without Riemannian updates.'
+                ) from exc
+            self.entity_embedding = geoopt.ManifoldParameter(
+                init_entity, manifold=geoopt.PoincareBall(c=abs(self.space.kappa_float)),
+            )
         else:
             self.entity_embedding = nn.Parameter(init_entity)
 
@@ -1023,7 +1008,7 @@ class KGEModel(nn.Module):
         )
 
         if model_name in _BIAS_MODELS:
-            use_bias = not (model_name == 'MuRP' and score_mode == 'cosine')
+            use_bias = score_mode != 'cosine'
             self.head_bias = nn.Parameter(torch.zeros(nentity), requires_grad=use_bias)
             self.tail_bias = nn.Parameter(torch.zeros(nentity), requires_grad=use_bias)
 
@@ -1161,8 +1146,10 @@ class KGEModel(nn.Module):
         if kind == 'inner':  # DistMult / ComplEx / QuatE ở chế độ distance (inner product)
             return -score
         energy = (self.margin_gamma if kind == 'margin' else 0.0) - score
-        if self.score_mode == 'cosine' and not self.has_active_score_activation(force_act=use_act):
+        if not self.has_active_score_activation(force_act=use_act):
+            # Không clamp: MuRE/MuRP/AttH có score = -d^2 + b_h + b_t có thể > 0 (energy < 0).
             return energy
+        # Activation làm việc trên khoảng cách không âm (với model có bias, bias âm sẽ bị cắt ở đây).
         return self._apply_score_activation(energy.clamp_min(0.0), force_act=use_act)
 
     def _score_raw(self, sample, mode: str = 'single') -> torch.Tensor:
@@ -1224,13 +1211,13 @@ class KGEModel(nn.Module):
         enc_mode = 'head-batch' if mode == 'head-batch' else 'tail-batch'
         return self.kge_scorer.query_encoder(head, relation, tail, enc_mode).squeeze(1)
 
-    def _compute_energy_broadcast(
-        self, positive_sample, entity_ids=None, mode='tail-batch', use_act=False, chunk_size=4096
-    ):
+    def _compute_energy_broadcast(self, positive_sample, entity_ids=None, mode='tail-batch', use_act=False, chunk_size=None):
         '''
         Model có bias thực thể (MuRE / MuRP / AttH): chấm đúng hàm score của scorer cho
-        phía cố định [M, 1, d] với từng chunk ứng viên [1, C, d] (broadcast, không gather [M, C, d]).
-        entity_ids=None -> toàn bộ thực thể.
+        phía cố định [M, 1, d] với từng chunk ứng viên [1, C, d]. Embedding ứng viên không bị
+        gather thành [M, C, d], nhưng các phép Möbius/expmap0/normalize trong encoder và distance
+        VẪN sinh vài tensor trung gian [M, C, d] => bộ nhớ ~ M*C*d*4B*(vài tensor); chunk_size điều
+        khiển đỉnh bộ nhớ này. chunk_size=None: tự chọn; <=0: không chia chunk. entity_ids=None -> tất cả.
         '''
         ent = self.entity_embedding
         cand_ids = (
@@ -1246,7 +1233,13 @@ class KGEModel(nn.Module):
         cand_bias_table = self.head_bias if head_side else self.tail_bias
 
         num_cand = cand_ids.numel()
-        step = num_cand if (chunk_size is None or chunk_size <= 0) else min(int(chunk_size), num_cand)
+        if chunk_size is None:
+            step = self._default_chunk_size(positive_sample.size(0), num_cand, bytes_budget=128 * 1024 * 1024)
+        elif chunk_size <= 0:
+            step = num_cand
+        else:
+            step = min(int(chunk_size), num_cand)
+
         chunks = []
         for start in range(0, num_cand, step):
             ids = cand_ids[start:start + step]
@@ -1282,9 +1275,7 @@ class KGEModel(nn.Module):
             return positive_sample.new_empty((batch_size, num_cand), dtype=self.entity_embedding.dtype)
 
         if hasattr(self, 'head_bias'):  # MuRE / MuRP / AttH
-            return self._compute_energy_broadcast(
-                positive_sample, entity_ids, mode=mode, use_act=use_act, chunk_size=chunk_size or 4096
-            )
+            return self._compute_energy_broadcast(positive_sample, entity_ids, mode=mode, use_act=use_act, chunk_size=chunk_size)
 
         if self._can_score_query_entities:
             candidates = self.entity_embedding if entity_ids is None else self.entity_embedding[entity_ids]
@@ -1369,13 +1360,13 @@ class KGEModel(nn.Module):
 
         # Giữ vector tịnh tiến hyperbolic rvh bên trong quả cầu Poincaré (tránh kẹp biên chết gradient)
         if model.model_name == 'MuRP' and model.space.is_hyperbolic:
-            with torch.no_grad():
-                rvh = model.relation_embedding[:, model.entity_dim:]
-                max_rvh_norm = 0.90 / (abs(model.space.kappa_float) ** 0.5)
-                norms = rvh.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-                scale = (max_rvh_norm / norms).clamp_max(1.0)
-                rvh.mul_(scale)
-
+            ratio = getattr(args, 'rvh_max_norm_ratio', 0.90 if model.score_mode == 'cosine' else None)
+            if ratio is not None:
+                with torch.no_grad():
+                    rvh = model.relation_embedding[:, model.entity_dim:]
+                    max_rvh_norm = ratio / (abs(model.space.kappa_float) ** 0.5)
+                    norms = rvh.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                    rvh.mul_((max_rvh_norm / norms).clamp_max(1.0))
         return log
 
     @staticmethod
@@ -1383,12 +1374,10 @@ class KGEModel(nn.Module):
         '''Countries S* datasets are evaluated on AUC-PR.'''
         sample = []
         y_true = []
-        relations = []
         for head, relation, tail in test_triples:
             for candidate_region in args.regions:
                 y_true.append(1 if candidate_region == tail else 0)
                 sample.append((head, relation, candidate_region))
-                relations.append(relation)
 
         sample = torch.LongTensor(sample)
         if args.cuda:
@@ -1397,10 +1386,8 @@ class KGEModel(nn.Module):
         with torch.no_grad():
             y_score = model(sample).squeeze(-1).cpu().numpy()
 
-        cls_metrics = triple_classification_metrics(
-            np.array(y_true), y_score, relations, threshold_mode='global'
-        )
-        return {'auc_pr': cls_metrics.get('roc_auc', 0.0)}
+        from sklearn.metrics import average_precision_score  # AUC-PR (không phải ROC-AUC)
+        return {'auc_pr': float(average_precision_score(np.asarray(y_true), y_score))}
 
     @staticmethod
     def _test_step_ranking(model, test_triples, all_true_triples, args):
