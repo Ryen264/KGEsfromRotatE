@@ -1,10 +1,33 @@
 #!/bin/bash
 # Danh sách các file config chạy tuần tự (dùng # để tạm bỏ qua config chưa muốn chạy)
 CONFIGS=(
-    #"configs/ComplEx128_WN18RR_kgau_100e.json"
+    # --- P0: Bắt buộc chạy trước (gom nhiều fix lớn nhất + đo lại tốc độ/VRAM) ---
     "configs/MuRP128_WN18RR_kgau_qs_200e.json"
+    "configs/AttH128_WN18RR_kgau_qs_200e.json"
     "configs/MuRP128_FB15k237_kgau_qs_200e.json"
+
+    # --- P1: Kiểm chứng các model đổi logic không gian / khoảng cách / bias ---
+    "configs/MuRE128_WN18RR_kgau_qs_200e.json"
+    "configs/MuRE128_WN18RR_sans_200e.json"
+    "configs/RotatE128_WN18RR_sans_200e.json"
+    "configs/MuRP128_WN18RR_sans_200e.json"
+    "configs/AttH128_WN18RR_sans_200e.json"
+
+    # --- P2: Regression check fix log_q=0 & mở rộng sang FB15k-237 ---
+    #"configs/ComplEx128_WN18RR_kgau_qs_200e.json"
+    #"configs/AttH128_FB15k237_kgau_qs_200e.json"
+    #"configs/MuRE128_FB15k237_kgau_qs_200e.json"
+    #"configs/ComplEx128_FB15k237_kgau_qs_200e.json"
+
+    # --- P3: Chạy thêm nếu đưa vào bảng thực nghiệm chính ---
+    #"configs/TransERR128_WN18RR_kgau_qs_200e.json"
+    #"configs/pRotatE128_WN18RR_kgau_qs_200e.json"
+    #"configs/MuRP128_WN18RR_kgau_100e.json"
+    #"configs/AttH128_WN18RR_kgau_100e.json"
+    #"configs/MuRE128_WN18RR_kgau_100e.json"
+    #"configs/TransE128_WN18RR_kgau_qs_200e.json"
 )
+
 
 main() {
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
