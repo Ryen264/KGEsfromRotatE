@@ -90,6 +90,18 @@ def parse_args(args=None):
     parser.add_argument('--space_dist_mode', type=str, default=None,
                         choices=['geodesic', 'squared_geodesic', 'l1', 'block_l2'],
                         help='Distance metric mode inside MatrixSpace')
+
+    def _parse_ball_eps(v):
+        if v is None or str(v).lower() in ('none', 'null'):
+            return None
+        if str(v).lower() == 'auto':
+            return 'auto'
+        return float(v)
+    parser.add_argument('--space_ball_eps', type=_parse_ball_eps, default=None,
+                        help="Poincare-ball projection margin: float in [0, 1), 'auto' (geoopt dtype), or None")
+
+    parser.add_argument('--rvh_max_norm_ratio', type=float, default=argparse.SUPPRESS,
+                        help='Optional MuRP rvh norm cap ratio (default in model.py: 0.90 for cosine, disabled for distance)')
     parser.add_argument('--curvature', type=float, default=1.0,
                         help='Positive curvature magnitude c=|kappa| for hyperbolic models when space_curvature is unset')
 
@@ -172,13 +184,13 @@ def parse_args(args=None):
     parser.add_argument('--gamma_linear_schedule', action='store_true')
     parser.add_argument('--gamma_schedule_end', default=0.1, type=float)
     parser.add_argument('--gamma_schedule_start_epoch', default=0, type=int)
-    parser.add_argument('--gamma_schedule_epochs', default=0, type=int)
+    parser.add_argument('--gamma_schedule_epochs', default=None, type=int)
 
     # Cải tiến 4: Geometry-First Warm-up cho qs_gamma
     parser.add_argument('--qs_warmup_schedule', action='store_true')
     parser.add_argument('--qs_warmup_start_mult', default=0.0, type=float)
     parser.add_argument('--qs_warmup_start_epoch', default=0, type=int)
-    parser.add_argument('--qs_warmup_epochs', default=0, type=int)
+    parser.add_argument('--qs_warmup_epochs', default=None, type=int)
 
     # Cải tiến 5: Xấp xỉ LogSumExp bằng In-Batch + Random Entities
     parser.add_argument('--qs_approx_mode', default='full', type=str,
@@ -245,7 +257,11 @@ def override_config(args):
     args.space_curvature = argparse_dict.get('space_curvature', None)
     args.space_norm_mode = argparse_dict.get('space_norm_mode', None)
     args.space_dist_mode = argparse_dict.get('space_dist_mode', None)
+    args.space_ball_eps = argparse_dict.get('space_ball_eps', getattr(args, 'space_ball_eps', None))
     args.curvature = argparse_dict.get('curvature', 1.0)
+    if not args.do_train:
+        args.loss = argparse_dict.get('loss', args.loss)
+        args.strategy = argparse_dict.get('strategy', args.strategy)
 
     args.score_activation = argparse_dict.get('score_activation', 'none')
     args.act_beta = argparse_dict.get('act_beta', 3.0)
@@ -421,6 +437,7 @@ def main(args):
         with open(os.path.join(args.generator_checkpoint, 'config.json'), 'r') as fjson:
             gen_args = json.load(fjson)
 
+        gen_ns = SimpleNamespace(**gen_args)
         generator_model = KGEModel(
             model_name=gen_args['model'],
             nentity=nentity,
@@ -429,11 +446,9 @@ def main(args):
             margin_gamma=gen_args['margin_gamma'],
             double_entity_embedding=gen_args['double_entity_embedding'],
             double_relation_embedding=gen_args['double_relation_embedding'],
-            score_mode=gen_args.get('score_mode', 'distance'),
-            space_block_size=gen_args.get('space_block_size', None),
-            space_curvature=gen_args.get('space_curvature', None),
-            space_norm_mode=gen_args.get('space_norm_mode', None),
-            space_dist_mode=gen_args.get('space_dist_mode', None),
+            score_mode=gen_args.get('score_mode', resolve_score_mode(gen_ns)),
+            norm_p=gen_args.get('norm_p', None),
+            space=build_space(gen_ns),
         )
         generator_model.load_state_dict(gen_checkpoint['model_state_dict'], strict=False)
         generator_model.eval()
@@ -455,8 +470,14 @@ def main(args):
     best_valid_metric = float('-inf')
     best_valid_epoch = None
     best_model_state = None
-    valid_metric_key = 'MRR' if not args.triple_classification else 'f1'
     epoch_times = []
+
+    if args.countries:
+        valid_metric_key = 'auc_pr'
+    elif args.triple_classification:
+        valid_metric_key = 'f1'
+    else:
+        valid_metric_key = 'MRR'
 
     if args.do_train:
         strategy = get_strategy(args)
@@ -467,7 +488,8 @@ def main(args):
             and getattr(args, 'qs_approx_mode', 'full') == 'in_batch_random'
             and getattr(args, 'qs_use_log_q', True)
         ):
-            set_qs_entity_stats(train_triples, nentity)
+            args.qs_stats_key = args.data_path
+            set_qs_entity_stats(train_triples, nentity, key=args.qs_stats_key)
 
         current_learning_rate = args.learning_rate
         optimizer = build_training_optimizer(kge_model, args)
@@ -521,7 +543,7 @@ def main(args):
                 step += 1
 
                 # --- Điều chỉnh Learning Rate ---
-                if step >= warm_up_steps_internal:
+                if warm_up_steps_internal > 0 and step >= warm_up_steps_internal:
                     current_learning_rate = current_learning_rate / 10
                     tqdm.write(f'Change learning_rate to {current_learning_rate} at epoch {epoch}')
                     set_optimizer_learning_rates(optimizer, current_learning_rate)
@@ -583,6 +605,7 @@ def main(args):
     peak_mem = torch.cuda.max_memory_allocated() / (1024 ** 3) if args.cuda else 0.0
 
     valid_lp, valid_tc, test_lp, test_tc = {}, {}, {}, {}
+    kge_model.eval()
 
     if args.do_valid:
         print('--> Valid Link Prediction...')

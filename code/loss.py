@@ -748,12 +748,16 @@ class KGAUQSLoss(BaseKGAULoss):
             energies = model.compute_energy_for_entities(sampled_triples, cand_ids, **energy_kwargs)
             logits = -energies / self.qs_temp
             if log_q is not None:
-                logits = logits - log_q.to(dtype=logits.dtype).unsqueeze(0)
-                # h_i, t_i của chính triple i luôn có mặt trong batch (Q = 1, log Q = 0): trả hai cột này
-                # về logit chưa hiệu chỉnh, tránh bị thổi phồng theo 1/Q(e) với thực thể hiếm.
+                # h_i, t_i của chính triple i luôn có mặt trong batch (Q = 1, log Q = 0): dùng mask +
+                # torch.where để tránh gán trùng cột khi h_i == t_i làm nhân đôi gradient vào energies[i, c].
                 self_cols = torch.searchsorted(cand_ids, sampled_triples[:, [0, 2]])  # [M, 2], luôn tồn tại
-                rows = torch.arange(logits.size(0), device=logits.device).unsqueeze(1).expand_as(self_cols)
-                logits[rows, self_cols] = (-energies[rows, self_cols] / self.qs_temp).to(logits.dtype)
+                self_mask = torch.zeros_like(logits, dtype=torch.bool)
+                self_mask.scatter_(1, self_cols, True)
+                logits = torch.where(
+                    self_mask,
+                    logits,
+                    logits - log_q.to(dtype=logits.dtype).unsqueeze(0),
+                )
             return logits, energies, cand_ids
 
         energies = model.compute_energy_all_entities(sampled_triples, **energy_kwargs)
@@ -867,11 +871,12 @@ class KGAUQSLoss(BaseKGAULoss):
 
         # 2. KGAU Uniformity (3 gammas q / y / e) - tự bỏ qua nếu gamma == 0
         if need_kgau_unif:
-            uniform_loss_sum, _, uniform_log = self._compute_uniform_terms(
+            uniform_loss_sum, uniform_count, uniform_log = self._compute_uniform_terms(
                 head, relation, tail, query_e, target_e, model
             )
+            uniform_loss = uniform_loss_sum / uniform_count if uniform_count > 0 else uniform_loss_sum
         else:
-            uniform_loss_sum, uniform_log = zero, {}
+            uniform_loss, uniform_log = zero, {}
 
         # 3. Query Sampling Uniformity (Geometry-First Warm-up + In-Batch/Random LSE)
         qs_gamma_eff = self.qs_gamma * get_qs_gamma_schedule_mult(self.args)
@@ -886,15 +891,16 @@ class KGAUQSLoss(BaseKGAULoss):
                 subsampling_weight=subsampling_weight,
             )
 
-        loss = self.align_weight * align_loss + uniform_loss_sum + qs_gamma_eff * qs_unif
+        loss = self.align_weight * align_loss + uniform_loss + qs_gamma_eff * qs_unif
 
         extra_log = {
             **uniform_log,
             'align_loss': align_loss.item(),
-            'uniform_loss': uniform_loss_sum.item(),
+            'uniform_loss': uniform_loss.item(),
             'qs_uniform': qs_unif.item(),
             'qs_cand_size': float(qs_cand_size),
         }
+
         if getattr(self.args, 'qs_warmup_schedule', False):
             extra_log['qs_gamma_eff'] = float(qs_gamma_eff)
         return self._finalize(loss, model, extra_log)

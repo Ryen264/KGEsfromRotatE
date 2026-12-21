@@ -927,7 +927,8 @@ class KGEModel(nn.Module):
         space_block_size: int = None,
         space_curvature: float = None,
         space_norm_mode: str = None,
-        space_dist_mode: str = None
+        space_dist_mode: str = None,
+        space_ball_eps=None,
     ):
         super(KGEModel, self).__init__()
         self.model_name = model_name
@@ -952,6 +953,7 @@ class KGEModel(nn.Module):
                 curvature=space_curvature,
                 norm_mode=space_norm_mode,
                 dist_mode=space_dist_mode,
+                ball_eps=space_ball_eps,
             )
 
         self.margin_gamma = nn.Parameter(
@@ -1055,17 +1057,19 @@ class KGEModel(nn.Module):
         curvature: float = None,
         norm_mode: str = None,
         dist_mode: str = None,
+        ball_eps=None,
     ) -> MatrixSpace:
-        return build_space(
-            SimpleNamespace(
-                model=model_name,
-                norm_p=norm_p,
-                space_block_size=block_size,
-                space_curvature=curvature,
-                space_norm_mode=norm_mode,
-                space_dist_mode=dist_mode,
-            )
+        kwargs = dict(
+            model=model_name,
+            norm_p=norm_p,
+            space_block_size=block_size,
+            space_curvature=curvature,
+            space_norm_mode=norm_mode,
+            space_dist_mode=dist_mode,
         )
+        if ball_eps is not None:
+            kwargs['space_ball_eps'] = ball_eps
+        return build_space(SimpleNamespace(**kwargs))
 
     def query_encoder(self, head, relation, tail=None, mode='tail-batch'):
         return self.kge_scorer.query_encoder(head, relation, tail, mode)
@@ -1149,7 +1153,7 @@ class KGEModel(nn.Module):
         if not self.has_active_score_activation(force_act=use_act):
             # Không clamp: MuRE/MuRP/AttH có score = -d^2 + b_h + b_t có thể > 0 (energy < 0).
             return energy
-        # Activation làm việc trên khoảng cách không âm (với model có bias, bias âm sẽ bị cắt ở đây).
+        # Activation làm việc trên khoảng cách không âm (với model có bias, phần b_h + b_t > d^2 làm energy < 0 sẽ bị cắt về 0 ở đây).
         return self._apply_score_activation(energy.clamp_min(0.0), force_act=use_act)
 
     def _score_raw(self, sample, mode: str = 'single') -> torch.Tensor:

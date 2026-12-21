@@ -80,7 +80,7 @@ class MatrixSpace(nn.Module):
         norm_mode: str = "global",
         dist_mode: str = "geodesic",
         eps: float = 1e-12,
-        ball_eps: Union[float, str] = 1e-5,       # "auto": theo dtype như geoopt
+        ball_eps: Union[float, str] = "auto",     # "auto": 4e-3 (float32), 1e-5 (float64)
     ):
         super().__init__()
         if block_size not in (1, 2, 4):
@@ -235,7 +235,8 @@ class MatrixSpace(nn.Module):
 
     @staticmethod
     def artanh(x: torch.Tensor) -> torch.Tensor:
-        return torch.atanh(x.clamp(-1.0 + 1e-5, 1.0 - 1e-5))
+        eps = _BALL_EPS.get(x.dtype, 4e-3)
+        return torch.atanh(x.clamp(-1.0 + eps, 1.0 - eps))
 
     def mobius_add(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """
@@ -399,7 +400,10 @@ def build_space(args) -> MatrixSpace:
     curvature = getattr(args, "space_curvature", None)
     norm_mode = getattr(args, "space_norm_mode", None)
     dist_mode = getattr(args, "space_dist_mode", None)
-    ball_eps = getattr(args, "space_ball_eps", 1e-5)  # float or "auto" (by dtype, like geoopt)
+    ball_eps = getattr(args, "space_ball_eps", None)
+
+    if ball_eps is None:
+        ball_eps = "auto"  # float or "auto" (by dtype, like geoopt)
 
     if block_size is None:
         block_size = _BLOCK_SIZE_BY_MODEL.get(model_name, 1)
